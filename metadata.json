@@ -1,0 +1,6 @@
+{
+  "name": "BikriBazar",
+  "description": "BikriBazar - Classifieds & Community marketplace for used sales, real estate, jobs, celebrations, services, and local news.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
