@@ -1,0 +1,152 @@
+{
+  "entities": {
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Global marketplace branding, contact info, about text, and social links.",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "maxLength": 80 },
+        "logoLetter": { "type": "string", "maxLength": 4 },
+        "customLogoUrl": { "type": "string", "maxLength": 150000 },
+        "publicSiteUrl": { "type": "string", "maxLength": 300 },
+        "contactPhone": { "type": "string", "maxLength": 30 },
+        "tagline": { "type": "string", "maxLength": 200 },
+        "aboutUs": { "type": "string", "maxLength": 600 },
+        "footerCredit": { "type": "string", "maxLength": 80 },
+        "socialLinks": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brandName", "logoLetter", "contactPhone", "aboutUs", "footerCredit", "socialLinks", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Marketplace category definition.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "name": { "type": "string", "maxLength": 80 },
+        "icon": { "type": "string", "maxLength": 60 },
+        "customIconUrl": { "type": "string", "maxLength": 150000 },
+        "formType": { "type": "string", "enum": ["used-items", "real-estate", "jobs", "celebrations", "services", "news"] },
+        "order": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "icon", "formType", "order", "updatedAt"]
+    },
+    "HeroBanner": {
+      "title": "HeroBanner",
+      "description": "Homepage carousel banner slide.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "subtitle": { "type": "string", "maxLength": 300 },
+        "image": { "type": "string", "maxLength": 700000 },
+        "linkUrl": { "type": "string", "maxLength": 500 },
+        "linkedPostId": { "type": "string", "maxLength": 80 },
+        "filterCategory": { "type": "string", "maxLength": 80 },
+        "order": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "image", "order", "updatedAt"]
+    },
+    "PromoAd": {
+      "title": "PromoAd",
+      "description": "Dual advertisement promotional banner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "maxLength": 160 },
+        "subtitle": { "type": "string", "maxLength": 300 },
+        "badge": { "type": "string", "maxLength": 60 },
+        "image": { "type": "string", "maxLength": 700000 },
+        "linkUrl": { "type": "string", "maxLength": 500 },
+        "order": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "image", "order", "updatedAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "Classified listing or community announcement.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "category": { "type": "string", "maxLength": 80 },
+        "title": { "type": "string", "maxLength": 200 },
+        "priceDisplay": { "type": "string", "maxLength": 80 },
+        "location": { "type": "string", "maxLength": 120 },
+        "timestamp": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["pending", "approved"] },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "sellerName": { "type": "string", "maxLength": 100 },
+        "sellerPhone": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "details": { "type": "object" },
+        "images": { "type": "array" }
+      },
+      "required": ["id", "category", "title", "priceDisplay", "location", "createdAt", "updatedAt", "status", "ownerId", "sellerName", "sellerPhone", "description", "images"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Community review and optional admin reply.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "author": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "maxLength": 100 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 1200 },
+        "timestamp": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["pending", "approved"] },
+        "adminReply": { "type": "string", "maxLength": 800 },
+        "ownerId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "author", "rating", "comment", "createdAt", "updatedAt", "status", "adminReply", "ownerId"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Admin UID allowlist entry.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Global site configuration document ('site')."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Marketplace category definitions."
+    },
+    "/banners/{bannerId}": {
+      "schema": { "$ref": "#/entities/HeroBanner" },
+      "description": "Top carousel hero banners."
+    },
+    "/promoAds/{promoId}": {
+      "schema": { "$ref": "#/entities/PromoAd" },
+      "description": "Dual advertisement banners."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/Post" },
+      "description": "Classified listings and community posts."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Community reviews and admin replies."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized administrator accounts."
+    }
+  }
+}

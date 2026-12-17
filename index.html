@@ -122,21 +122,15 @@
       REVIEWS: 'bb_reviews_v2',
       USER: 'bb_current_user_v2',
       USERS_LIST: 'bb_registered_users_v2',
-      ADMIN_HASH: 'bb_admin_hash_v2',
       WISHLIST: 'bb_wishlist_v2',
       VISITOR_STATS: 'bb_visitor_stats_v2'
     };
-
-    // SHA-256 hash of default admin password ('admin123') - no plaintext password in source
-    const DEFAULT_ADMIN_SHA256 = '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9';
 
     const DEFAULT_SETTINGS = {
       brandName: 'BikriBazar',
       logoLetter: 'B',
       customLogoUrl: '',
       publicSiteUrl: '',
-      supabaseUrl: '',
-      supabaseAnonKey: '',
       contactPhone: '9059085972',
       tagline: "India's Trusted Classifieds & Community",
       aboutUs: 'Your trusted local marketplace and neighborhood bulletin. Buy & sell pre-owned items, explore properties, discover jobs, celebrate milestones, and stay updated with local news.',
@@ -479,7 +473,8 @@
       visitorStats: { total: 1, todayDate: '', todayCount: 1 },
       storageMetrics: { totalBytes: 0, postsBytes: 0, bannersBytes: 0, otherBytes: 0, quotaBytes: 0 },
       pregeneratedShareCard: null,
-      supabaseConnected: false,
+      firebaseReady: false,
+      firebaseConnected: false,
       activeView: 'home',
       selectedCategory: 'all',
       currentSlide: 0,
@@ -574,68 +569,8 @@
       });
     }
 
-    async function pushToSupabaseIfConfigured(key, value) {
-      const url = (state.settings.supabaseUrl || '').trim().replace(/\/+$/, '');
-      const anonKey = (state.settings.supabaseAnonKey || '').trim();
-      if (!url || !anonKey) return false;
-      if (key === STORAGE_KEYS.USER || key === STORAGE_KEYS.WISHLIST) return false;
-      try {
-        const res = await fetch(`${url}/rest/v1/marketplace_kv?on_conflict=key`, {
-          method: 'POST',
-          headers: {
-            'apikey': anonKey,
-            'Authorization': `Bearer ${anonKey}`,
-            'Content-Type': 'application/json',
-            'Prefer': 'resolution=merge-duplicates,return=minimal'
-          },
-          body: JSON.stringify({ key, value, updated_at: new Date().toISOString() })
-        });
-        state.supabaseConnected = res.ok;
-        return res.ok;
-      } catch (_) {
-        state.supabaseConnected = false;
-        return false;
-      }
-    }
-
-    async function pullFromSupabaseIfConfigured() {
-      const url = (state.settings.supabaseUrl || '').trim().replace(/\/+$/, '');
-      const anonKey = (state.settings.supabaseAnonKey || '').trim();
-      if (!url || !anonKey) {
-        state.supabaseConnected = false;
-        return false;
-      }
-      try {
-        const res = await fetch(`${url}/rest/v1/marketplace_kv?select=key,value`, {
-          headers: {
-            'apikey': anonKey,
-            'Authorization': `Bearer ${anonKey}`
-          }
-        });
-        if (!res.ok) {
-          state.supabaseConnected = false;
-          return false;
-        }
-        const rows = await res.json();
-        state.supabaseConnected = true;
-        if (Array.isArray(rows) && rows.length > 0) {
-          for (const row of rows) {
-            if (!row || row.value === undefined) continue;
-            await dbSet(row.key, row.value);
-          }
-          await hydrateStateFromIndexedDB(true);
-          render();
-        }
-        return true;
-      } catch (_) {
-        state.supabaseConnected = false;
-        return false;
-      }
-    }
-
     function saveState(key, value) {
       dbSet(key, value);
-      pushToSupabaseIfConfigured(key, value);
       if (state.activeView === 'admin') {
         computeWebsiteStorageMetrics();
       }
@@ -666,7 +601,6 @@
         stats.todayCount += 1;
         sessionStorage.setItem('bb_visit_counted', '1');
         await dbSet(STORAGE_KEYS.VISITOR_STATS, stats);
-        pushToSupabaseIfConfigured(STORAGE_KEYS.VISITOR_STATS, stats);
       }
       state.visitorStats = stats;
     }
@@ -732,15 +666,6 @@
       }
     }
 
-    async function sha256Hex(text) {
-      if (window.crypto && window.crypto.subtle) {
-        const buf = new TextEncoder().encode(text);
-        const hash = await crypto.subtle.digest('SHA-256', buf);
-        return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2, '0')).join('');
-      }
-      return text === 'admin123' ? DEFAULT_ADMIN_SHA256 : '';
-    }
-
     function showToast(message, type = 'success') {
       const container = document.getElementById('toast-container');
       if (!container) return;
@@ -762,46 +687,72 @@
         .replace(/>/g, '&gt;');
     }
 
-    // Preserve uploaded banner, advertisement and post photos at their original
-    // dimensions and quality. CSS object-fit: contain handles different ratios.
+    // Compress uploaded images so every Firestore document stays well under the 1MB limit
+    function compressDataUrlToLimit(dataUrl, maxDim = 1280, maxChars = 420000, initialQuality = 0.82) {
+      return new Promise((resolve) => {
+        if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) {
+          resolve(dataUrl || '');
+          return;
+        }
+        if (dataUrl.length <= maxChars) {
+          resolve(dataUrl);
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            if (width > height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          let out = '';
+          let scale = 1;
+          for (let attempt = 0; attempt < 5; attempt++) {
+            canvas.width = Math.max(120, Math.round(width * scale));
+            canvas.height = Math.max(120, Math.round(height * scale));
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            const q = Math.max(0.45, initialQuality - attempt * 0.09);
+            out = canvas.toDataURL('image/webp', q);
+            if (!out.startsWith('data:image/webp')) {
+              out = canvas.toDataURL('image/jpeg', q);
+            }
+            if (out.length <= maxChars) break;
+            scale *= 0.8;
+          }
+          resolve(out || dataUrl);
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      });
+    }
+
     function readOriginalImageFile(file) {
       return new Promise((resolve) => {
         const reader = new FileReader();
-        reader.onload = (e) => resolve(e.target.result || '');
+        reader.onload = async (e) => {
+          const raw = e.target.result || '';
+          const fitted = await compressDataUrlToLimit(raw, 1280, 420000, 0.84);
+          resolve(fitted);
+        };
         reader.onerror = () => resolve('');
         reader.readAsDataURL(file);
       });
     }
 
-    function compressImageFile(file, maxDim = 1080, quality = 0.72) {
+    function compressImageFile(file, maxDim = 960, quality = 0.72, maxChars = 130000) {
       return new Promise((resolve) => {
         const reader = new FileReader();
-        reader.onload = (e) => {
-          const img = new Image();
-          img.onload = () => {
-            let { width, height } = img;
-            if (width > maxDim || height > maxDim) {
-              if (width > height) {
-                height = Math.round((height * maxDim) / width);
-                width = maxDim;
-              } else {
-                width = Math.round((width * maxDim) / height);
-                height = maxDim;
-              }
-            }
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(img, 0, 0, width, height);
-            let out = canvas.toDataURL('image/webp', quality);
-            if (!out.startsWith('data:image/webp')) {
-              out = canvas.toDataURL('image/jpeg', quality);
-            }
-            resolve(out);
-          };
-          img.onerror = () => resolve(e.target.result);
-          img.src = e.target.result;
+        reader.onload = async (e) => {
+          const raw = e.target.result || '';
+          const fitted = await compressDataUrlToLimit(raw, maxDim, maxChars, quality);
+          resolve(fitted);
         };
         reader.onerror = () => resolve('');
         reader.readAsDataURL(file);
@@ -974,7 +925,7 @@
       for (let i = 0; i < chosen.length; i++) {
         state.uploadProgress = Math.min(92, Math.round(((i + 0.5) / chosen.length) * 90));
         render();
-        const dataUrl = await readOriginalImageFile(chosen[i]);
+        const dataUrl = await compressImageFile(chosen[i], 900, 0.72, 125000);
         if (dataUrl) state.uploadedImages.push(dataUrl);
       }
 
@@ -1003,10 +954,12 @@
       return '₹' + val;
     }
 
-    function handleCreatePostSubmit(event) {
+    async function handleCreatePostSubmit(event) {
       event.preventDefault();
-      if (!state.currentUser) {
-        showToast('Please sign in first.', 'error');
+      if (!state.currentUser || !state.currentUser.uid) {
+        state.showLoginModal = true;
+        showToast('Please sign in with Google first.', 'error');
+        render();
         return;
       }
       const form = event.target;
@@ -1051,22 +1004,25 @@
       const newPost = {
         id: 'post-' + Date.now(),
         category: state.postModalCategory,
-        title: form.title.value.trim(),
-        priceDisplay,
-        location: form.location.value.trim(),
+        title: form.title.value.trim().slice(0, 200),
+        priceDisplay: priceDisplay.slice(0, 80),
+        location: form.location.value.trim().slice(0, 120),
         timestamp: 'Just now',
         createdAt: Date.now(),
         status: state.currentUser.role === 'admin' ? 'approved' : 'pending',
-        ownerEmail: state.currentUser.email || 'admin@bikribazar.in',
-        sellerName: form.sellerName.value.trim(),
-        sellerPhone: form.sellerPhone.value.trim(),
-        description: form.description.value.trim(),
+        ownerId: state.currentUser.uid,
+        sellerName: form.sellerName.value.trim().slice(0, 100),
+        sellerPhone: form.sellerPhone.value.trim().slice(0, 40),
+        description: form.description.value.trim().slice(0, 3000),
         details,
         images: state.uploadedImages.length ? [...state.uploadedImages] : [fallbackImg]
       };
 
       state.posts.unshift(newPost);
       saveState(STORAGE_KEYS.POSTS, state.posts);
+      if (window.bbCloud) {
+        await window.bbCloud.savePost(newPost, true);
+      }
       state.showPostModal = false;
       state.postDraft = {};
       state.uploadedImages = [];
@@ -1077,61 +1033,131 @@
     // =========================================================================
     // 4. AUTHENTICATION, REVIEWS, SHARING & ADMIN HANDLERS
     // =========================================================================
-    function handleUserRegister(event) {
+    function formatAuthErrorToast(err, fallbackMsg) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user') return '';
+      if (code === 'auth/operation-not-allowed') {
+        return 'Enable Email/Password in Firebase Console → Authentication → Sign-in method.';
+      }
+      if (code === 'auth/email-already-in-use') return 'Email already registered. Please sign in.';
+      if (code === 'auth/weak-password') return 'Password must be at least 6 characters.';
+      if (code === 'auth/invalid-email') return 'Please enter a valid email address.';
+      if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+        return 'Invalid email or password.';
+      }
+      if (code === 'auth/unauthorized-domain') {
+        return 'Add this domain to Firebase Console → Authentication → Authorized domains.';
+      }
+      return fallbackMsg;
+    }
+
+    async function handleUserRegister(event) {
       event.preventDefault();
+      if (!window.bbCloud) {
+        showToast('Cloud auth is initializing, please try again.', 'error');
+        return;
+      }
       const form = event.target;
       const name = form.regName.value.trim();
       const email = form.regEmail.value.trim().toLowerCase();
       const password = form.regPassword.value;
-      if (state.registeredUsers.some(u => u.email === email)) {
-        showToast('Email already registered. Please sign in.', 'error');
-        return;
+      try {
+        const userObj = await window.bbCloud.registerWithEmail(name, email, password);
+        if (!userObj) return;
+        state.showLoginModal = false;
+        showToast(`Welcome, ${(userObj.name || 'Member').slice(0, 14)}!`);
+        render();
+      } catch (err) {
+        const msg = formatAuthErrorToast(err, 'Registration failed. Please try again.');
+        if (msg) showToast(msg, 'error');
       }
-      const userObj = { name, email, password, role: 'user' };
-      state.registeredUsers.push(userObj);
-      state.currentUser = { name, email, role: 'user' };
-      saveState(STORAGE_KEYS.USERS_LIST, state.registeredUsers);
-      saveState(STORAGE_KEYS.USER, state.currentUser);
-      state.showLoginModal = false;
-      showToast(`Welcome, ${name.slice(0, 8)}!`);
-      render();
     }
 
-    function handleUserEmailLogin(event) {
+    async function handleUserEmailLogin(event) {
       event.preventDefault();
+      if (!window.bbCloud) {
+        showToast('Cloud auth is initializing, please try again.', 'error');
+        return;
+      }
       const form = event.target;
       const email = form.loginEmail.value.trim().toLowerCase();
       const password = form.loginPassword.value;
-      const found = state.registeredUsers.find(u => u.email === email && u.password === password);
-      if (!found) {
-        showToast('Invalid email or password.', 'error');
+      try {
+        const userObj = await window.bbCloud.signInWithEmail(email, password);
+        if (!userObj) return;
+        state.showLoginModal = false;
+        if (userObj.role === 'admin') {
+          showToast('Welcome back, Admin!');
+        } else {
+          showToast(`Signed in as ${(userObj.name || 'Member').slice(0, 14)}`);
+        }
+        render();
+      } catch (err) {
+        const msg = formatAuthErrorToast(err, 'Sign in failed. Please check your credentials.');
+        if (msg) showToast(msg, 'error');
+      }
+    }
+
+    async function handleAdminEmailLogin(event) {
+      event.preventDefault();
+      if (!window.bbCloud) {
+        showToast('Cloud auth is initializing, please try again.', 'error');
         return;
       }
-      state.currentUser = { name: found.name, email: found.email, role: 'user' };
-      saveState(STORAGE_KEYS.USER, state.currentUser);
-      state.showLoginModal = false;
-      showToast(`Signed in as ${found.name.slice(0, 8)}`);
-      render();
-    }
-
-    async function handleAdminPasswordLogin(event) {
-      event.preventDefault();
-      const pwd = document.getElementById('admin-only-password')?.value || '';
-      const storedHash = (await dbGet(STORAGE_KEYS.ADMIN_HASH)) || DEFAULT_ADMIN_SHA256;
-      const enteredHash = await sha256Hex(pwd);
-      if (enteredHash === storedHash) {
-        state.currentUser = { name: 'Admin', email: '', role: 'admin' };
-        saveState(STORAGE_KEYS.USER, state.currentUser);
+      const form = event.target;
+      const email = form.adminEmail.value.trim().toLowerCase();
+      const password = form.adminPassword.value;
+      try {
+        const userObj = await window.bbCloud.signInWithEmail(email, password);
+        if (!userObj) return;
         state.showLoginModal = false;
-        state.activeView = 'admin';
-        showToast('Admin Dashboard unlocked!');
+        if (userObj.role === 'admin') {
+          state.activeView = 'admin';
+          showToast('Admin Dashboard unlocked! All edits sync live.');
+        } else {
+          showToast('Signed in, but this account needs a verified Admin email.', 'error');
+        }
         render();
-      } else {
-        showToast('Incorrect admin password.', 'error');
+      } catch (err) {
+        const msg = formatAuthErrorToast(err, 'Admin sign-in failed.');
+        if (msg) showToast(msg, 'error');
       }
     }
 
-    function logoutUser() {
+    async function signInWithGoogleAuth(openAdminOnSuccess = false) {
+      if (!window.bbCloud) {
+        showToast('Cloud auth is initializing, please try again.', 'error');
+        return;
+      }
+      try {
+        const userObj = await window.bbCloud.signInWithGoogle();
+        if (!userObj) return;
+        state.showLoginModal = false;
+        if (openAdminOnSuccess) {
+          if (userObj.role === 'admin') {
+            state.activeView = 'admin';
+            showToast('Admin Dashboard unlocked! All edits sync live.');
+          } else {
+            showToast('Signed in, but this Google account is not an Admin.', 'error');
+          }
+        } else {
+          if (userObj.role === 'admin') {
+            showToast('Welcome back, Admin!');
+          } else {
+            showToast(`Signed in as ${(userObj.name || 'Member').slice(0, 14)}`);
+          }
+        }
+        render();
+      } catch (err) {
+        const msg = formatAuthErrorToast(err, 'Google sign-in failed. Please try again.');
+        if (msg) showToast(msg, 'error');
+      }
+    }
+
+    async function logoutUser() {
+      if (window.bbCloud) {
+        await window.bbCloud.signOutUser();
+      }
       state.currentUser = null;
       saveState(STORAGE_KEYS.USER, null);
       if (state.activeView === 'admin' || state.activeView === 'my-ads') state.activeView = 'home';
@@ -1150,23 +1176,32 @@
       render();
     }
 
-    function handleSubmitReview(event) {
+    async function handleSubmitReview(event) {
       event.preventDefault();
-      if (!state.currentUser) return;
+      if (!state.currentUser || !state.currentUser.uid) {
+        state.showLoginModal = true;
+        showToast('Please sign in to submit a review.', 'error');
+        render();
+        return;
+      }
       const form = event.target;
       const rev = {
         id: 'rev-' + Date.now(),
-        author: state.currentUser.name || 'Member',
-        role: form.role.value.trim() || 'Community Member',
+        author: (state.currentUser.name || 'Member').slice(0, 100),
+        role: (form.role.value.trim() || 'Community Member').slice(0, 100),
         rating: Number(form.rating.value) || 5,
-        comment: form.comment.value.trim(),
+        comment: form.comment.value.trim().slice(0, 1200),
         timestamp: 'Just now',
         createdAt: Date.now(),
         status: state.currentUser.role === 'admin' ? 'approved' : 'pending',
-        adminReply: ''
+        adminReply: '',
+        ownerId: state.currentUser.uid
       };
       state.reviews.unshift(rev);
       saveState(STORAGE_KEYS.REVIEWS, state.reviews);
+      if (window.bbCloud) {
+        await window.bbCloud.saveReview(rev, true);
+      }
       state.showWriteReviewModal = false;
       showToast(rev.status === 'approved' ? 'Review published!' : 'Review submitted for Admin approval!');
       render();
@@ -1665,24 +1700,26 @@
       render();
     }
 
-    function adminApprovePost(id) {
+    async function adminApprovePost(id) {
       const p = state.posts.find(item => item.id === id);
       if (p) {
         p.status = 'approved';
         saveState(STORAGE_KEYS.POSTS, state.posts);
-        showToast('Post approved and live!');
+        if (window.bbCloud) await window.bbCloud.savePost(p, false);
+        showToast('Post approved and live for all visitors!');
         render();
       }
     }
 
-    function adminDeletePost(id) {
+    async function adminDeletePost(id) {
       state.posts = state.posts.filter(item => item.id !== id);
       saveState(STORAGE_KEYS.POSTS, state.posts);
+      if (window.bbCloud) await window.bbCloud.deletePost(id);
       showToast('Post deleted.');
       render();
     }
 
-    function adminSavePostEdit(event, id) {
+    async function adminSavePostEdit(event, id) {
       event.preventDefault();
       const form = event.target;
       const p = state.posts.find(item => item.id === id);
@@ -1696,13 +1733,14 @@
         if (form.status) p.status = form.status.value;
         p.description = form.description.value.trim();
         saveState(STORAGE_KEYS.POSTS, state.posts);
+        if (window.bbCloud) await window.bbCloud.savePost(p, false);
         state.editingPostId = null;
-        showToast('Post updated!');
+        showToast('Post updated live!');
         render();
       }
     }
 
-    function adminRemovePostImage(postId, imgIndex) {
+    async function adminRemovePostImage(postId, imgIndex) {
       const p = state.posts.find(item => item.id === postId);
       if (!p || !Array.isArray(p.images) || p.images.length <= 1) {
         showToast('At least 1 image is required on a post.', 'error');
@@ -1710,40 +1748,44 @@
       }
       p.images.splice(imgIndex, 1);
       saveState(STORAGE_KEYS.POSTS, state.posts);
+      if (window.bbCloud) await window.bbCloud.savePost(p, false);
       showToast('Image removed from post.');
       render();
     }
 
-    function adminApproveReview(id) {
+    async function adminApproveReview(id) {
       const r = state.reviews.find(item => item.id === id);
       if (r) {
         r.status = 'approved';
         saveState(STORAGE_KEYS.REVIEWS, state.reviews);
-        showToast('Review approved!');
+        if (window.bbCloud) await window.bbCloud.saveReview(r, false);
+        showToast('Review approved and live!');
         render();
       }
     }
 
-    function adminDeleteReview(id) {
+    async function adminDeleteReview(id) {
       state.reviews = state.reviews.filter(item => item.id !== id);
       saveState(STORAGE_KEYS.REVIEWS, state.reviews);
+      if (window.bbCloud) await window.bbCloud.deleteReview(id);
       showToast('Review deleted.');
       render();
     }
 
-    function adminSaveReviewReply(event, id) {
+    async function adminSaveReviewReply(event, id) {
       event.preventDefault();
       const r = state.reviews.find(item => item.id === id);
       if (r) {
         r.adminReply = event.target.reply.value.trim();
         saveState(STORAGE_KEYS.REVIEWS, state.reviews);
+        if (window.bbCloud) await window.bbCloud.saveReview(r, false);
         state.replyingReviewId = null;
-        showToast('Admin reply saved!');
+        showToast('Admin reply saved live!');
         render();
       }
     }
 
-    function adminSaveReviewEdit(event, id) {
+    async function adminSaveReviewEdit(event, id) {
       event.preventDefault();
       const form = event.target;
       const r = state.reviews.find(item => item.id === id);
@@ -1754,8 +1796,9 @@
         r.comment = form.comment.value.trim();
         r.adminReply = form.adminReply.value.trim();
         saveState(STORAGE_KEYS.REVIEWS, state.reviews);
+        if (window.bbCloud) await window.bbCloud.saveReview(r, false);
         state.editingReviewId = null;
-        showToast('Review & admin reply updated!');
+        showToast('Review & admin reply updated live!');
         render();
       }
     }
@@ -1769,12 +1812,13 @@
       if (compressed) {
         b.image = compressed;
         saveState(STORAGE_KEYS.BANNERS, state.banners);
-        showToast('Banner image updated in original quality!');
+        if (window.bbCloud) await window.bbCloud.saveBanner(b);
+        showToast('Banner image updated live!');
         render();
       }
     }
 
-    function adminSaveBannerMeta(event, bannerId) {
+    async function adminSaveBannerMeta(event, bannerId) {
       event.preventDefault();
       const form = event.target;
       const b = state.banners.find(item => item.id === bannerId);
@@ -1784,7 +1828,8 @@
       b.linkUrl = form.linkUrl.value.trim();
       b.linkedPostId = form.linkedPostId.value;
       saveState(STORAGE_KEYS.BANNERS, state.banners);
-      showToast('Banner link & details saved!');
+      if (window.bbCloud) await window.bbCloud.saveBanner(b);
+      showToast('Banner link & details saved live!');
       render();
     }
 
@@ -1797,12 +1842,13 @@
       if (compressed) {
         ad.image = compressed;
         saveState(STORAGE_KEYS.PROMO_ADS, state.promoAds);
-        showToast('Advertisement banner image updated!');
+        if (window.bbCloud) await window.bbCloud.savePromoAd(ad);
+        showToast('Advertisement banner updated live!');
         render();
       }
     }
 
-    function adminSavePromoAdMeta(event, promoId) {
+    async function adminSavePromoAdMeta(event, promoId) {
       event.preventDefault();
       const form = event.target;
       const ad = state.promoAds.find(item => item.id === promoId);
@@ -1812,23 +1858,25 @@
       ad.badge = form.badge.value.trim() || 'Sponsored';
       ad.linkUrl = form.linkUrl.value.trim();
       saveState(STORAGE_KEYS.PROMO_ADS, state.promoAds);
-      showToast('Advertisement banner link & details saved!');
+      if (window.bbCloud) await window.bbCloud.savePromoAd(ad);
+      showToast('Advertisement banner saved live!');
       render();
     }
 
     async function adminUploadLogo(event) {
       const file = event.target.files?.[0];
       if (!file) return;
-      const compressed = await compressImageFile(file, 256, 0.85);
+      const compressed = await compressImageFile(file, 256, 0.85, 80000);
       if (compressed) {
         state.settings.customLogoUrl = compressed;
         saveState(STORAGE_KEYS.SETTINGS, state.settings);
-        showToast('Logo updated!');
+        if (window.bbCloud) await window.bbCloud.saveSettings(state.settings);
+        showToast('Logo updated live!');
         render();
       }
     }
 
-    function adminSaveSettings(event) {
+    async function adminSaveSettings(event) {
       event.preventDefault();
       const form = event.target;
       state.settings.brandName = form.brandName.value.trim() || 'BikriBazar';
@@ -1848,61 +1896,15 @@
         email: form.email.value.trim() || 'mailto:support@bikribazar.in'
       };
       saveState(STORAGE_KEYS.SETTINGS, state.settings);
+      if (window.bbCloud) await window.bbCloud.saveSettings(state.settings);
       document.title = `${state.settings.brandName} - Classifieds & Community`;
-      showToast('Website branding & footer settings saved!');
+      showToast('Website branding & footer settings saved live!');
       render();
-    }
-
-    async function adminChangePassword(event) {
-      event.preventDefault();
-      const newPwd = event.target.newAdminPwd.value.trim();
-      if (newPwd.length < 4) {
-        showToast('Password must be at least 4 characters.', 'error');
-        return;
-      }
-      const hash = await sha256Hex(newPwd);
-      await dbSet(STORAGE_KEYS.ADMIN_HASH, hash);
-      pushToSupabaseIfConfigured(STORAGE_KEYS.ADMIN_HASH, hash);
-      event.target.reset();
-      showToast('Admin password updated securely!');
-    }
-
-    async function adminSaveSupabaseConfig(event) {
-      event.preventDefault();
-      const form = event.target;
-      const supabaseUrl = form.supabaseUrl.value.trim().replace(/\/+$/, '');
-      const supabaseAnonKey = form.supabaseAnonKey.value.trim();
-      state.settings.supabaseUrl = supabaseUrl;
-      state.settings.supabaseAnonKey = supabaseAnonKey;
-      await dbSet(STORAGE_KEYS.SETTINGS, state.settings);
-
-      if (!supabaseUrl || !supabaseAnonKey) {
-        state.supabaseConnected = false;
-        showToast('Supabase keys cleared. Running on local IndexedDB storage.');
-        render();
-        return;
-      }
-
-      const ok = await pullFromSupabaseIfConfigured();
-      if (ok) {
-        await Promise.all([
-          pushToSupabaseIfConfigured(STORAGE_KEYS.SETTINGS, state.settings),
-          pushToSupabaseIfConfigured(STORAGE_KEYS.CATEGORIES, state.categories),
-          pushToSupabaseIfConfigured(STORAGE_KEYS.BANNERS, state.banners),
-          pushToSupabaseIfConfigured(STORAGE_KEYS.PROMO_ADS, state.promoAds),
-          pushToSupabaseIfConfigured(STORAGE_KEYS.POSTS, state.posts),
-          pushToSupabaseIfConfigured(STORAGE_KEYS.REVIEWS, state.reviews),
-          pushToSupabaseIfConfigured(STORAGE_KEYS.USERS_LIST, state.registeredUsers)
-        ]);
-      }
-      render();
-      showToast(ok ? 'Supabase free cloud synced with IndexedDB!' : 'Saved Supabase credentials — ensure marketplace_kv table exists.', ok ? 'success' : 'error');
     }
 
     async function adminExportFullBackup() {
-      const adminHash = (await dbGet(STORAGE_KEYS.ADMIN_HASH)) || DEFAULT_ADMIN_SHA256;
       const backupPayload = {
-        version: '2.1',
+        version: '3.0',
         exportedAt: new Date().toISOString(),
         brandName: state.settings.brandName,
         data: {
@@ -1911,9 +1913,7 @@
           banners: state.banners,
           promoAds: state.promoAds,
           posts: state.posts,
-          reviews: state.reviews,
-          registeredUsers: state.registeredUsers,
-          adminHash
+          reviews: state.reviews
         }
       };
       const blob = new Blob([JSON.stringify(backupPayload, null, 2)], { type: 'application/json' });
@@ -1921,12 +1921,12 @@
       const a = document.createElement('a');
       a.href = url;
       const safeName = (state.settings.brandName || 'BikriBazar').replace(/[^a-z0-9]+/gi, '_');
-      a.download = `${safeName}_IndexedDB_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `${safeName}_Cloud_Backup_${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1500);
-      showToast('Full IndexedDB website & user backup downloaded!');
+      showToast('Full website backup downloaded!');
     }
 
     async function adminImportFullBackup(event) {
@@ -1960,17 +1960,13 @@
           state.reviews = d.reviews;
           saveState(STORAGE_KEYS.REVIEWS, state.reviews);
         }
-        if (Array.isArray(d.registeredUsers)) {
-          state.registeredUsers = d.registeredUsers;
-          saveState(STORAGE_KEYS.USERS_LIST, state.registeredUsers);
-        }
-        if (typeof d.adminHash === 'string' && d.adminHash.length > 10) {
-          await dbSet(STORAGE_KEYS.ADMIN_HASH, d.adminHash);
-          pushToSupabaseIfConfigured(STORAGE_KEYS.ADMIN_HASH, d.adminHash);
-        }
         document.title = `${state.settings.brandName} - Classifieds & Community`;
+        if (window.bbCloud && state.currentUser?.role === 'admin') {
+          await window.bbCloud.syncAllToCloud();
+        } else {
+          showToast('Backup restored locally!');
+        }
         render();
-        showToast('Backup restored into IndexedDB!');
       } catch (_) {
         showToast('Invalid backup JSON file.', 'error');
       } finally {
@@ -1978,17 +1974,10 @@
       }
     }
 
-    function adminDeleteRegisteredUser(email) {
-      state.registeredUsers = state.registeredUsers.filter(u => u.email !== email);
-      saveState(STORAGE_KEYS.USERS_LIST, state.registeredUsers);
-      showToast('User account removed.');
-      render();
-    }
-
     async function adminUploadCatIcon(event, isEdit = false) {
       const file = event.target.files?.[0];
       if (!file) return;
-      const compressed = await compressImageFile(file, 160, 0.85);
+      const compressed = await compressImageFile(file, 160, 0.85, 60000);
       if (compressed) {
         if (isEdit) state.editCategoryIconUrl = compressed;
         else state.newCategoryIconUrl = compressed;
@@ -1997,50 +1986,56 @@
       }
     }
 
-    function adminAddCategory(event) {
+    async function adminAddCategory(event) {
       event.preventDefault();
       const form = event.target;
       const name = form.catName.value.trim();
       if (!name) return;
-      const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString().slice(-3);
-      state.categories.push({
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'cat';
+      const id = `${slug}-${Date.now().toString().slice(-4)}`;
+      const cat = {
         id,
-        name,
-        icon: form.catIcon.value || 'tag',
+        name: name.slice(0, 80),
+        icon: (form.catIcon.value || 'tag').slice(0, 60),
         customIconUrl: state.newCategoryIconUrl || '',
         formType: form.formType.value || 'used-items'
-      });
+      };
+      state.categories.push(cat);
       state.newCategoryIconUrl = '';
       saveState(STORAGE_KEYS.CATEGORIES, state.categories);
-      showToast('Category added!');
+      if (window.bbCloud) await window.bbCloud.saveCategory(cat, state.categories.length - 1);
+      showToast('Category added live!');
       render();
     }
 
-    function adminSaveCategoryEdit(event, catId) {
+    async function adminSaveCategoryEdit(event, catId) {
       event.preventDefault();
       const form = event.target;
-      const c = state.categories.find(item => item.id === catId);
+      const idx = state.categories.findIndex(item => item.id === catId);
+      const c = state.categories[idx];
       if (c) {
-        c.name = form.catName.value.trim() || c.name;
-        c.icon = form.catIcon.value || c.icon;
+        c.name = (form.catName.value.trim() || c.name).slice(0, 80);
+        c.icon = (form.catIcon.value || c.icon).slice(0, 60);
         c.formType = form.formType.value || c.formType;
         if (state.editCategoryIconUrl) c.customIconUrl = state.editCategoryIconUrl;
         saveState(STORAGE_KEYS.CATEGORIES, state.categories);
+        if (window.bbCloud) await window.bbCloud.saveCategory(c, idx);
         state.editingCategoryId = null;
         state.editCategoryIconUrl = '';
-        showToast('Category updated!');
+        showToast('Category updated live!');
         render();
       }
     }
 
-    function adminDeleteCategory(catId) {
+    async function adminDeleteCategory(catId) {
       if (state.categories.length <= 1) {
         showToast('At least 1 category must remain.', 'error');
         return;
       }
       state.categories = state.categories.filter(c => c.id !== catId);
       saveState(STORAGE_KEYS.CATEGORIES, state.categories);
-      showToast('Category deleted.');
+      if (window.bbCloud) await window.bbCloud.deleteCategory(catId);
+      showToast('Category deleted live.');
       render();
     }
 
@@ -2297,7 +2292,11 @@
     function renderMyAdsView() {
       const savedPosts = state.posts.filter(p => state.wishlist.includes(p.id));
       const myPosts = state.currentUser
-        ? state.posts.filter(p => state.currentUser.role === 'admin' || p.ownerEmail === state.currentUser.email)
+        ? state.posts.filter(p =>
+            state.currentUser.role === 'admin' ||
+            (state.currentUser.uid && p.ownerId === state.currentUser.uid) ||
+            (state.currentUser.email && p.ownerEmail === state.currentUser.email)
+          )
         : [];
 
       return `
@@ -2552,10 +2551,18 @@
         <section class="max-w-7xl mx-auto px-4 sm:px-6 pt-6 space-y-5">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h1 class="bevel-heading text-xl sm:text-2xl">Admin Control Dashboard</h1>
-              <p class="text-xs text-gray-500">Approve posts, edit listings, manage banners, categories, reviews & site branding.</p>
+              <div class="flex flex-wrap items-center gap-2">
+                <h1 class="bevel-heading text-xl sm:text-2xl">Admin Control Dashboard</h1>
+                <span class="px-2.5 py-1 rounded-full text-[10px] font-extrabold ${state.firebaseConnected ? 'bg-brand-mint text-brand-dark' : 'bg-amber-100 text-amber-800'}">
+                  ${state.firebaseConnected ? '● FIREBASE CLOUD LIVE' : '● CONNECTING CLOUD...'}
+                </span>
+              </div>
+              <p class="text-xs text-gray-500">Approve posts, edit listings, manage banners, categories, reviews & site branding — synced live to all visitors & Incognito.</p>
             </div>
-            <button onclick="state.activeView='home'; render();" class="px-4 py-2 rounded-full bg-white border text-xs font-bold">← Back to Marketplace</button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" onclick="window.bbCloud && window.bbCloud.syncAllToCloud();" class="px-4 py-2 rounded-full bg-brand-primary text-white text-xs font-bold shadow-2xs">Sync All to Live Cloud</button>
+              <button onclick="state.activeView='home'; render();" class="px-4 py-2 rounded-full bg-white border text-xs font-bold">← Back to Marketplace</button>
+            </div>
           </div>
 
           <!-- Website Analytics & Storage Space Overview Cards -->
@@ -2604,7 +2611,7 @@
             <button onclick="state.adminTab='posts'; render();" class="px-4 py-2 rounded-full text-xs font-bold ${state.adminTab === 'posts' ? 'bg-brand-primary text-white' : 'bg-white border'}">All Posts (${state.posts.length})</button>
             <button onclick="state.adminTab='reviews'; render();" class="px-4 py-2 rounded-full text-xs font-bold ${state.adminTab === 'reviews' ? 'bg-brand-primary text-white' : 'bg-white border'}">Reviews (${state.reviews.length})</button>
             <button onclick="state.adminTab='banners'; render();" class="px-4 py-2 rounded-full text-xs font-bold ${state.adminTab === 'banners' ? 'bg-brand-primary text-white' : 'bg-white border'}">Banners &amp; Promo Ads</button>
-            <button onclick="state.adminTab='users-backup'; render();" class="px-4 py-2 rounded-full text-xs font-bold ${state.adminTab === 'users-backup' ? 'bg-brand-primary text-white' : 'bg-white border'}">IndexedDB &amp; Supabase (${state.registeredUsers.length})</button>
+            <button onclick="state.adminTab='users-backup'; render();" class="px-4 py-2 rounded-full text-xs font-bold ${state.adminTab === 'users-backup' ? 'bg-brand-primary text-white' : 'bg-white border'}">Cloud Sync &amp; Backup</button>
             <button onclick="state.adminTab='settings'; render();" class="px-4 py-2 rounded-full text-xs font-bold ${state.adminTab === 'settings' ? 'bg-brand-primary text-white' : 'bg-white border'}">Branding, Categories &amp; Security</button>
           </div>
 
@@ -2915,23 +2922,21 @@
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <div class="bg-white rounded-3xl p-5 border border-gray-100 shadow-card space-y-4">
                 <div class="flex items-center justify-between">
-                  <h3 class="font-display font-bold text-base text-gray-900">IndexedDB Offline-First + Supabase Sync</h3>
-                  <span class="px-2.5 py-1 rounded-full text-[10px] font-extrabold ${state.supabaseConnected ? 'bg-brand-mint text-brand-dark' : 'bg-emerald-100 text-brand-dark'}">
-                    ${state.supabaseConnected ? '● INDEXEDDB + SUPABASE LIVE' : '● INDEXEDDB ACTIVE'}
+                  <h3 class="font-display font-bold text-base text-gray-900">Firebase Firestore Cloud Sync</h3>
+                  <span class="px-2.5 py-1 rounded-full text-[10px] font-extrabold ${state.firebaseConnected ? 'bg-brand-mint text-brand-dark' : 'bg-amber-100 text-amber-800'}">
+                    ${state.firebaseConnected ? '● FIRESTORE LIVE' : '● CONNECTING...'}
                   </span>
                 </div>
                 <p class="text-xs text-gray-500 leading-relaxed">
-                  All changes save automatically to browser <strong>IndexedDB</strong> so content persists across reloads &amp; restarts. When launching on <strong>Netlify</strong>, paste your free <strong>Supabase</strong> URL &amp; Anon Key below (with table <code class="px-1.5 py-0.5 rounded bg-gray-100 font-mono text-[11px]">marketplace_kv(key text primary key, value jsonb, updated_at timestamptz)</code>) to sync live for all visitors.
+                  All Admin changes (settings, banners, promo ads, categories, post approvals, and reviews) sync automatically to <strong>Firebase Firestore</strong> so every visitor and Incognito browser sees updates immediately.
                 </p>
-                <form onsubmit="adminSaveSupabaseConfig(event)" class="space-y-2.5 text-xs">
-                  <input name="supabaseUrl" value="${esc(state.settings.supabaseUrl || '')}" placeholder="Supabase Project URL (https://xyz.supabase.co)" class="w-full px-3 py-2 rounded-xl border bg-brand-surface" />
-                  <input name="supabaseAnonKey" value="${esc(state.settings.supabaseAnonKey || '')}" placeholder="Supabase Anon Public Key (eyJhbGci...)" class="w-full px-3 py-2 rounded-xl border bg-brand-surface" />
-                  <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-primary hover:bg-brand-dark text-white font-bold">Save &amp; Sync with Supabase</button>
-                </form>
+                <button type="button" onclick="window.bbCloud && window.bbCloud.syncAllToCloud();" class="w-full py-2.5 rounded-xl bg-brand-primary hover:bg-brand-dark text-white text-xs font-bold">
+                  Sync All Current Listings, Banners &amp; Settings to Cloud Now
+                </button>
 
                 <div class="pt-4 border-t border-gray-100 space-y-2.5">
-                  <h4 class="font-bold text-xs text-gray-800 uppercase">Full IndexedDB Data Backup &amp; Restore</h4>
-                  <p class="text-[11px] text-gray-500">Export all users, posts, compressed photos, promo ads, reviews, banners, and settings as JSON, or restore anytime.</p>
+                  <h4 class="font-bold text-xs text-gray-800 uppercase">Full Data Backup &amp; Restore</h4>
+                  <p class="text-[11px] text-gray-500">Export all posts, compressed photos, promo ads, reviews, banners, and settings as JSON, or restore anytime.</p>
                   <div class="grid grid-cols-2 gap-2.5 text-xs">
                     <button type="button" onclick="adminExportFullBackup()" class="py-2.5 px-3 rounded-xl bg-brand-dark text-white font-bold flex items-center justify-center gap-1.5">
                       <i data-lucide="download" class="w-4 h-4"></i>
@@ -2947,25 +2952,12 @@
               </div>
 
               <div class="bg-white rounded-3xl p-5 border border-gray-100 shadow-card space-y-3">
-                <h3 class="font-display font-bold text-base text-gray-900">Registered Users (${state.registeredUsers.length})</h3>
-                ${state.registeredUsers.length === 0 ? `
-                  <p class="text-xs text-gray-400">No registered user accounts yet. Users who register via Login / Register appear here automatically.</p>
-                ` : `
-                  <div class="space-y-2 max-h-[420px] overflow-y-auto pr-1">
-                    ${state.registeredUsers.map(u => {
-                      const userPostsCount = state.posts.filter(p => p.ownerEmail === u.email).length;
-                      return `
-                        <div class="p-3 rounded-2xl bg-brand-surface border border-gray-200 flex items-center justify-between gap-2 text-xs">
-                          <div class="min-w-0">
-                            <div class="font-bold text-gray-900 truncate">${esc(u.name)}</div>
-                            <div class="text-[11px] text-gray-500 truncate">${esc(u.email)} • <span class="text-brand-primary font-bold">${userPostsCount} ads</span></div>
-                          </div>
-                          <button type="button" onclick="adminDeleteRegisteredUser('${esc(u.email)}')" class="px-2.5 py-1 rounded-xl bg-red-100 text-red-700 font-bold shrink-0">Remove</button>
-                        </div>
-                      `;
-                    }).join('')}
-                  </div>
-                `}
+                <h3 class="font-display font-bold text-base text-gray-900">Cloud Admin &amp; Visitor Access</h3>
+                <div class="p-3.5 rounded-2xl bg-brand-surface border border-gray-200 text-xs space-y-1.5">
+                  <div class="font-bold text-gray-900">Signed-in Admin Account</div>
+                  <div class="text-gray-600">${esc(state.currentUser?.email || 'Not signed in')}</div>
+                  <div class="text-[11px] text-brand-primary font-semibold">Protected by Firebase Authentication &amp; Firestore Security Rules.</div>
+                </div>
               </div>
             </div>
           ` : ''}
@@ -2979,7 +2971,7 @@
                     Upload Custom Logo
                     <input type="file" accept="image/*" onchange="adminUploadLogo(event)" class="hidden" />
                   </label>
-                  ${state.settings.customLogoUrl ? `<button onclick="state.settings.customLogoUrl=''; saveState(STORAGE_KEYS.SETTINGS, state.settings); render();" class="text-xs text-red-600 font-bold">Remove Logo</button>` : ''}
+                  ${state.settings.customLogoUrl ? `<button onclick="state.settings.customLogoUrl=''; saveState(STORAGE_KEYS.SETTINGS, state.settings); window.bbCloud && window.bbCloud.saveSettings(state.settings); render();" class="text-xs text-red-600 font-bold">Remove Logo</button>` : ''}
                 </div>
                 <form onsubmit="adminSaveSettings(event)" class="space-y-3 text-xs">
                   <div class="grid grid-cols-3 gap-2">
@@ -3019,13 +3011,10 @@
                   <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-primary text-white font-bold">Save All Branding & Links</button>
                 </form>
 
-                <form onsubmit="adminChangePassword(event)" class="pt-4 border-t space-y-2 text-xs">
-                  <label class="block font-bold text-gray-700">Update Admin Password</label>
-                  <div class="flex gap-2">
-                    <input name="newAdminPwd" type="password" required placeholder="New admin password" class="flex-1 px-3 py-2 rounded-xl border" />
-                    <button type="submit" class="px-4 py-2 rounded-xl bg-brand-dark text-white font-bold">Update</button>
-                  </div>
-                </form>
+                <div class="pt-4 border-t space-y-1.5 text-xs">
+                  <div class="font-bold text-gray-800">Admin Access Protection</div>
+                  <p class="text-[11px] text-gray-500">Admin access is secured via Google Sign-In (<span class="font-semibold text-gray-700">${esc(state.currentUser?.email || 'vivibazar23@gmail.com')}</span>) and Firebase Firestore security rules.</p>
+                </div>
               </div>
 
               <div class="bg-white rounded-3xl p-5 border border-gray-100 shadow-card space-y-4">
@@ -3524,8 +3513,8 @@
 
             ${state.currentUser ? `
               <div class="p-4 rounded-2xl bg-brand-light border border-brand-mint text-center">
-                <div class="font-bold text-sm text-brand-dark">Signed in as ${(state.currentUser.name || 'Member').slice(0, 8)}</div>
-                <div class="text-xs text-gray-500 mt-0.5">${state.currentUser.email || 'Administrator'}</div>
+                <div class="font-bold text-sm text-brand-dark">Signed in as ${esc((state.currentUser.name || 'Member').slice(0, 18))}</div>
+                <div class="text-xs text-gray-500 mt-0.5">${esc(state.currentUser.email || 'Member')}</div>
                 <div class="mt-4 flex flex-wrap justify-center gap-2">
                   ${state.currentUser.role === 'admin' ? `
                     <button onclick="state.showLoginModal=false; state.activeView='admin'; render();" class="px-4 py-2 rounded-xl bg-brand-dark text-white text-xs font-bold">Admin Dashboard</button>
@@ -3538,7 +3527,7 @@
             ` : `
               <div class="grid grid-cols-2 gap-2 p-1 rounded-2xl bg-gray-100 mb-4">
                 <button onclick="state.loginTab='user'; render();" class="py-2 rounded-xl text-xs font-bold ${state.loginTab === 'user' ? 'bg-white text-brand-dark shadow-xs' : 'text-gray-500'}">User Login / Register</button>
-                <button onclick="state.loginTab='admin'; render();" class="py-2 rounded-xl text-xs font-bold ${state.loginTab === 'admin' ? 'bg-white text-brand-dark shadow-xs' : 'text-gray-500'}">Admin Password</button>
+                <button onclick="state.loginTab='admin'; render();" class="py-2 rounded-xl text-xs font-bold ${state.loginTab === 'admin' ? 'bg-white text-brand-dark shadow-xs' : 'text-gray-500'}">Admin Login</button>
               </div>
 
               ${state.loginTab === 'user' ? `
@@ -3559,9 +3548,9 @@
                     </div>
                     <div>
                       <label class="block text-xs font-bold text-gray-700 mb-1">Password</label>
-                      <input name="regPassword" type="password" required minlength="4" placeholder="Create password" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
+                      <input name="regPassword" type="password" required minlength="6" placeholder="Create password (min 6 chars)" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
                     </div>
-                    <button type="submit" class="w-full py-3 rounded-2xl bg-brand-primary text-white font-bold text-sm">Register & Sign In</button>
+                    <button type="submit" class="w-full py-3 rounded-2xl bg-brand-primary hover:bg-brand-dark text-white font-bold text-sm transition">Register &amp; Sign In</button>
                   </form>
                 ` : `
                   <form onsubmit="handleUserEmailLogin(event)" class="space-y-3">
@@ -3573,17 +3562,37 @@
                       <label class="block text-xs font-bold text-gray-700 mb-1">Password</label>
                       <input name="loginPassword" type="password" required placeholder="Enter your password" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
                     </div>
-                    <button type="submit" class="w-full py-3 rounded-2xl bg-brand-primary text-white font-bold text-sm">Sign In</button>
+                    <button type="submit" class="w-full py-3 rounded-2xl bg-brand-primary hover:bg-brand-dark text-white font-bold text-sm transition">Sign In</button>
                   </form>
                 `}
+
+                <div class="relative my-4 text-center">
+                  <div class="border-t border-gray-200"></div>
+                  <span class="px-2.5 bg-white text-[11px] font-bold text-gray-400 relative -top-2.5">OR</span>
+                </div>
+
+                <button type="button" onclick="signInWithGoogleAuth(false)" class="w-full py-2.5 px-4 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-800 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition">
+                  <svg class="w-4 h-4 fill-brand-primary" viewBox="0 0 24 24"><path d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z"/></svg>
+                  <span>Continue with Google</span>
+                </button>
               ` : `
-                <form onsubmit="handleAdminPasswordLogin(event)" class="space-y-3">
-                  <div>
-                    <label class="block text-xs font-bold text-gray-700 mb-1">Admin Password</label>
-                    <input id="admin-only-password" type="password" required placeholder="Enter admin password" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
+                <div class="space-y-3">
+                  <button type="button" onclick="signInWithGoogleAuth(true)" class="w-full py-3 px-4 rounded-2xl bg-brand-dark hover:bg-brand-primary text-white font-bold text-sm flex items-center justify-center gap-2.5 shadow transition">
+                    <svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z"/></svg>
+                    <span>Admin Sign In with Google (vivibazar23@gmail.com)</span>
+                  </button>
+
+                  <div class="relative my-2 text-center">
+                    <div class="border-t border-gray-200"></div>
+                    <span class="px-2.5 bg-white text-[10px] font-bold text-gray-400 relative -top-2.5">OR ADMIN EMAIL</span>
                   </div>
-                  <button type="submit" class="w-full py-3 rounded-2xl bg-brand-dark text-white font-bold text-sm">Unlock Admin Dashboard</button>
-                </form>
+
+                  <form onsubmit="handleAdminEmailLogin(event)" class="space-y-2.5">
+                    <input name="adminEmail" type="email" required value="vivibazar23@gmail.com" placeholder="Admin Email" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
+                    <input name="adminPassword" type="password" required placeholder="Admin Password" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
+                    <button type="submit" class="w-full py-2.5 rounded-2xl bg-gray-900 hover:bg-brand-dark text-white font-bold text-xs sm:text-sm transition">Unlock Admin Dashboard</button>
+                  </form>
+                </div>
               `}
             `}
           </div>
@@ -3827,8 +3836,706 @@
       document.title = `${state.settings.brandName} - Classifieds & Community`;
       render();
       startHeroSlider();
-      await pullFromSupabaseIfConfigured();
+      if (window.bbCloud && typeof window.bbCloud.init === 'function') {
+        await window.bbCloud.init();
+      }
     });
+  </script>
+
+  <!-- Firebase Auth & Cloud Firestore Live Sync Module -->
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.4.0/firebase-app.js';
+    import {
+      getAuth,
+      GoogleAuthProvider,
+      onAuthStateChanged,
+      createUserWithEmailAndPassword,
+      signInWithEmailAndPassword,
+      updateProfile,
+      sendEmailVerification,
+      signInWithPopup,
+      signOut
+    } from 'https://www.gstatic.com/firebasejs/11.4.0/firebase-auth.js';
+    import {
+      getFirestore,
+      doc,
+      getDoc,
+      getDocFromServer,
+      setDoc,
+      deleteDoc,
+      collection,
+      query,
+      where,
+      limit,
+      onSnapshot,
+      serverTimestamp,
+      writeBatch
+    } from 'https://www.gstatic.com/firebasejs/11.4.0/firebase-firestore.js';
+
+    const OperationType = {
+      CREATE: 'create',
+      UPDATE: 'update',
+      DELETE: 'delete',
+      LIST: 'list',
+      GET: 'get',
+      WRITE: 'write'
+    };
+
+    const ADMIN_EMAIL = 'vivibazar23@gmail.com';
+    let app = null;
+    let db = null;
+    let auth = null;
+    const googleProvider = new GoogleAuthProvider();
+
+    const cloudKnown = {
+      settings: false,
+      categories: false,
+      banners: false,
+      promoAds: false,
+      posts: false,
+      reviews: false
+    };
+
+    const cloudPostIds = new Set();
+    const cloudReviewIds = new Set();
+    let publicApprovedPosts = [];
+    let ownerPosts = [];
+    let adminAllPosts = null;
+    let publicApprovedReviews = [];
+    let ownerReviews = [];
+    let adminAllReviews = null;
+    let authUnsub = null;
+    let userListeners = [];
+    let publicListenersStarted = false;
+
+    function handleFirestoreError(error, operationType, path) {
+      const errInfo = {
+        error: error instanceof Error ? error.message : String(error),
+        authInfo: {
+          userId: auth?.currentUser?.uid || null,
+          email: auth?.currentUser?.email || null,
+          emailVerified: auth?.currentUser?.emailVerified ?? null,
+          isAnonymous: auth?.currentUser?.isAnonymous ?? null,
+          tenantId: auth?.currentUser?.tenantId || null,
+          providerInfo: auth?.currentUser?.providerData?.map(p => ({
+            providerId: p.providerId,
+            email: p.email
+          })) || []
+        },
+        operationType,
+        path
+      };
+      console.error('Firestore Error: ', JSON.stringify(errInfo));
+      if (typeof window.showToast === 'function' && operationType !== OperationType.GET) {
+        window.showToast('Cloud sync error: please ensure you are signed in with Admin Google account.', 'error');
+      }
+      throw new Error(JSON.stringify(errInfo));
+    }
+
+    async function loadFirebaseConfig() {
+      for (const url of ['./firebase-applet-config.json', '/firebase-applet-config.json']) {
+        try {
+          const res = await fetch(url, { cache: 'no-store' });
+          if (res.ok) return await res.json();
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    async function testConnection() {
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        state.firebaseConnected = true;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('the client is offline')) {
+          console.error('Please check your Firebase configuration.');
+          state.firebaseConnected = false;
+        } else {
+          state.firebaseConnected = true;
+        }
+      }
+    }
+
+    function mergePostsFromCloud() {
+      if (adminAllPosts !== null) {
+        if (adminAllPosts.length > 0 || cloudKnown.posts) {
+          state.posts = [...adminAllPosts].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+          dbSet(STORAGE_KEYS.POSTS, state.posts);
+        }
+        return;
+      }
+      const mergedMap = new Map();
+      for (const p of publicApprovedPosts) mergedMap.set(p.id, p);
+      for (const p of ownerPosts) mergedMap.set(p.id, p);
+      const merged = Array.from(mergedMap.values()).sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      if (merged.length > 0 || cloudKnown.posts) {
+        state.posts = merged;
+        dbSet(STORAGE_KEYS.POSTS, state.posts);
+      }
+    }
+
+    function mergeReviewsFromCloud() {
+      if (adminAllReviews !== null) {
+        if (adminAllReviews.length > 0 || cloudKnown.reviews) {
+          state.reviews = [...adminAllReviews].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+          dbSet(STORAGE_KEYS.REVIEWS, state.reviews);
+        }
+        return;
+      }
+      const mergedMap = new Map();
+      for (const r of publicApprovedReviews) mergedMap.set(r.id, r);
+      for (const r of ownerReviews) mergedMap.set(r.id, r);
+      const merged = Array.from(mergedMap.values()).sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+      if (merged.length > 0 || cloudKnown.reviews) {
+        state.reviews = merged;
+        dbSet(STORAGE_KEYS.REVIEWS, state.reviews);
+      }
+    }
+
+    function normalizeDocTimestamps(raw) {
+      const copy = { ...raw };
+      let ms = 0;
+      if (copy.createdAt && typeof copy.createdAt.toMillis === 'function') {
+        ms = copy.createdAt.toMillis();
+        copy._createdAtTs = copy.createdAt;
+        copy.createdAt = ms;
+      } else if (typeof copy.createdAt === 'number') {
+        ms = copy.createdAt;
+      }
+      if (copy.updatedAt && typeof copy.updatedAt.toMillis === 'function') {
+        copy.updatedAt = copy.updatedAt.toMillis();
+      }
+      copy.createdAtMs = ms;
+      return copy;
+    }
+
+    function startPublicListeners() {
+      if (publicListenersStarted || !db) return;
+      publicListenersStarted = true;
+
+      onSnapshot(doc(db, 'settings', 'site'), (snap) => {
+        state.firebaseConnected = true;
+        if (snap.exists()) {
+          cloudKnown.settings = true;
+          const data = snap.data();
+          state.settings = {
+            ...DEFAULT_SETTINGS,
+            ...data,
+            socialLinks: { ...DEFAULT_SETTINGS.socialLinks, ...(data.socialLinks || {}) }
+          };
+          dbSet(STORAGE_KEYS.SETTINGS, state.settings);
+          document.title = `${state.settings.brandName} - Classifieds & Community`;
+          render();
+        }
+      }, (err) => handleFirestoreError(err, OperationType.GET, 'settings/site'));
+
+      onSnapshot(query(collection(db, 'categories'), limit(50)), (snap) => {
+        state.firebaseConnected = true;
+        if (!snap.empty) {
+          cloudKnown.categories = true;
+          const list = snap.docs
+            .map(d => normalizeDocTimestamps(d.data()))
+            .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+          state.categories = list;
+          dbSet(STORAGE_KEYS.CATEGORIES, list);
+          render();
+        }
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'categories'));
+
+      onSnapshot(query(collection(db, 'banners'), limit(20)), (snap) => {
+        state.firebaseConnected = true;
+        if (!snap.empty) {
+          cloudKnown.banners = true;
+          const list = snap.docs
+            .map(d => normalizeDocTimestamps(d.data()))
+            .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+          state.banners = list;
+          dbSet(STORAGE_KEYS.BANNERS, list);
+          render();
+        }
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'banners'));
+
+      onSnapshot(query(collection(db, 'promoAds'), limit(20)), (snap) => {
+        state.firebaseConnected = true;
+        if (!snap.empty) {
+          cloudKnown.promoAds = true;
+          const list = snap.docs
+            .map(d => normalizeDocTimestamps(d.data()))
+            .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+          state.promoAds = list;
+          dbSet(STORAGE_KEYS.PROMO_ADS, list);
+          render();
+        }
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'promoAds'));
+
+      onSnapshot(query(collection(db, 'posts'), where('status', '==', 'approved'), limit(60)), (snap) => {
+        state.firebaseConnected = true;
+        if (!snap.empty) cloudKnown.posts = true;
+        snap.docs.forEach(d => cloudPostIds.add(d.id));
+        publicApprovedPosts = snap.docs.map(d => normalizeDocTimestamps(d.data()));
+        mergePostsFromCloud();
+        render();
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'posts'));
+
+      onSnapshot(query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(50)), (snap) => {
+        state.firebaseConnected = true;
+        if (!snap.empty) cloudKnown.reviews = true;
+        snap.docs.forEach(d => cloudReviewIds.add(d.id));
+        publicApprovedReviews = snap.docs.map(d => normalizeDocTimestamps(d.data()));
+        mergeReviewsFromCloud();
+        render();
+      }, (err) => handleFirestoreError(err, OperationType.LIST, 'reviews'));
+    }
+
+    function clearUserListeners() {
+      userListeners.forEach(unsub => { try { unsub(); } catch (_) {} });
+      userListeners = [];
+      ownerPosts = [];
+      ownerReviews = [];
+      adminAllPosts = null;
+      adminAllReviews = null;
+    }
+
+    function startUserListeners(userObj) {
+      clearUserListeners();
+      if (!db || !userObj || !userObj.uid) return;
+
+      if (userObj.role === 'admin') {
+        userListeners.push(
+          onSnapshot(query(collection(db, 'posts'), limit(100)), (snap) => {
+            if (!snap.empty) cloudKnown.posts = true;
+            snap.docs.forEach(d => cloudPostIds.add(d.id));
+            adminAllPosts = snap.docs.map(d => normalizeDocTimestamps(d.data()));
+            mergePostsFromCloud();
+            render();
+          }, (err) => handleFirestoreError(err, OperationType.LIST, 'posts'))
+        );
+
+        userListeners.push(
+          onSnapshot(query(collection(db, 'reviews'), limit(100)), (snap) => {
+            if (!snap.empty) cloudKnown.reviews = true;
+            snap.docs.forEach(d => cloudReviewIds.add(d.id));
+            adminAllReviews = snap.docs.map(d => normalizeDocTimestamps(d.data()));
+            mergeReviewsFromCloud();
+            render();
+          }, (err) => handleFirestoreError(err, OperationType.LIST, 'reviews'))
+        );
+      } else {
+        userListeners.push(
+          onSnapshot(query(collection(db, 'posts'), where('ownerId', '==', userObj.uid), limit(50)), (snap) => {
+            if (!snap.empty) cloudKnown.posts = true;
+            snap.docs.forEach(d => cloudPostIds.add(d.id));
+            ownerPosts = snap.docs.map(d => normalizeDocTimestamps(d.data()));
+            mergePostsFromCloud();
+            render();
+          }, (err) => handleFirestoreError(err, OperationType.LIST, 'posts'))
+        );
+
+        userListeners.push(
+          onSnapshot(query(collection(db, 'reviews'), where('ownerId', '==', userObj.uid), limit(50)), (snap) => {
+            if (!snap.empty) cloudKnown.reviews = true;
+            snap.docs.forEach(d => cloudReviewIds.add(d.id));
+            ownerReviews = snap.docs.map(d => normalizeDocTimestamps(d.data()));
+            mergeReviewsFromCloud();
+            render();
+          }, (err) => handleFirestoreError(err, OperationType.LIST, 'reviews'))
+        );
+      }
+    }
+
+    async function resolveUserRole(fbUser) {
+      if (!fbUser) return null;
+      let isAdmin = fbUser.email === ADMIN_EMAIL && fbUser.emailVerified === true;
+      if (!isAdmin) {
+        try {
+          const adminDoc = await getDoc(doc(db, 'admins', fbUser.uid));
+          if (adminDoc.exists()) isAdmin = true;
+        } catch (_) {}
+      }
+      return {
+        uid: fbUser.uid,
+        name: fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : 'Member'),
+        email: fbUser.email || '',
+        role: isAdmin ? 'admin' : 'user'
+      };
+    }
+
+    function buildSettingsPayload(s) {
+      const links = s.socialLinks || DEFAULT_SETTINGS.socialLinks;
+      return {
+        brandName: String(s.brandName || 'BikriBazar').slice(0, 80),
+        logoLetter: String(s.logoLetter || 'B').slice(0, 4),
+        customLogoUrl: String(s.customLogoUrl || '').slice(0, 150000),
+        publicSiteUrl: String(s.publicSiteUrl || '').slice(0, 300),
+        contactPhone: String(s.contactPhone || '9059085972').slice(0, 30),
+        tagline: String(s.tagline || DEFAULT_SETTINGS.tagline).slice(0, 200),
+        aboutUs: String(s.aboutUs || '').slice(0, 600),
+        footerCredit: String(s.footerCredit || 'Neno Cloud').slice(0, 80),
+        socialLinks: {
+          whatsapp: String(links.whatsapp || '').slice(0, 300),
+          facebook: String(links.facebook || '').slice(0, 300),
+          instagram: String(links.instagram || '').slice(0, 300),
+          twitter: String(links.twitter || '').slice(0, 300),
+          youtube: String(links.youtube || '').slice(0, 300),
+          email: String(links.email || '').slice(0, 300)
+        },
+        updatedAt: serverTimestamp()
+      };
+    }
+
+    function buildCategoryPayload(c, orderIdx) {
+      return {
+        id: String(c.id).slice(0, 80),
+        name: String(c.name || 'Category').slice(0, 80),
+        icon: String(c.icon || 'tag').slice(0, 60),
+        customIconUrl: String(c.customIconUrl || '').slice(0, 150000),
+        formType: ['used-items', 'real-estate', 'jobs', 'celebrations', 'services', 'news'].includes(c.formType) ? c.formType : 'used-items',
+        order: Number(orderIdx ?? 0),
+        updatedAt: serverTimestamp()
+      };
+    }
+
+    async function buildBannerPayload(b, orderIdx) {
+      const fittedImg = await compressDataUrlToLimit(b.image || '', 1280, 420000, 0.84);
+      b.image = fittedImg;
+      return {
+        id: String(b.id).slice(0, 80),
+        title: String(b.title || '').slice(0, 160),
+        subtitle: String(b.subtitle || '').slice(0, 300),
+        image: fittedImg,
+        linkUrl: String(b.linkUrl || '').slice(0, 500),
+        linkedPostId: String(b.linkedPostId || '').slice(0, 80),
+        filterCategory: String(b.filterCategory || '').slice(0, 80),
+        order: Number(orderIdx ?? 0),
+        updatedAt: serverTimestamp()
+      };
+    }
+
+    async function buildPromoPayload(ad, orderIdx) {
+      const fittedImg = await compressDataUrlToLimit(ad.image || '', 1280, 420000, 0.84);
+      ad.image = fittedImg;
+      return {
+        id: String(ad.id).slice(0, 80),
+        title: String(ad.title || '').slice(0, 160),
+        subtitle: String(ad.subtitle || '').slice(0, 300),
+        badge: String(ad.badge || 'Sponsored').slice(0, 60),
+        image: fittedImg,
+        linkUrl: String(ad.linkUrl || '').slice(0, 500),
+        order: Number(orderIdx ?? 0),
+        updatedAt: serverTimestamp()
+      };
+    }
+
+    async function buildPostPayload(p, isCreate) {
+      const fallbackImg = 'https://images.unsplash.com/photo-1556742049-0cfed4f6a45d?auto=format&fit=crop&w=900&q=80';
+      const rawImgs = Array.isArray(p.images) && p.images.length ? p.images.slice(0, 5) : [fallbackImg];
+      const fittedImgs = [];
+      for (const im of rawImgs) {
+        fittedImgs.push(await compressDataUrlToLimit(im, 900, 125000, 0.72));
+      }
+      p.images = fittedImgs;
+      const cleanDetails = {};
+      if (p.details && typeof p.details === 'object') {
+        Object.entries(p.details).slice(0, 10).forEach(([k, v]) => {
+          cleanDetails[String(k).slice(0, 40)] = String(v).slice(0, 120);
+        });
+      }
+      const ownerId = isCreate
+        ? (auth?.currentUser?.uid || p.ownerId || 'admin')
+        : (p.ownerId || auth?.currentUser?.uid || 'admin');
+      p.ownerId = ownerId;
+      return {
+        id: String(p.id).slice(0, 80),
+        category: String(p.category || 'used-sales').slice(0, 80),
+        title: String(p.title || 'Listing').slice(0, 200),
+        priceDisplay: String(p.priceDisplay || '₹0').slice(0, 80),
+        location: String(p.location || 'India').slice(0, 120),
+        timestamp: String(p.timestamp || 'Just now').slice(0, 60),
+        createdAt: isCreate || !p._createdAtTs ? serverTimestamp() : p._createdAtTs,
+        updatedAt: serverTimestamp(),
+        status: p.status === 'approved' ? 'approved' : 'pending',
+        ownerId: String(ownerId).slice(0, 128),
+        sellerName: String(p.sellerName || 'Member').slice(0, 100),
+        sellerPhone: String(p.sellerPhone || '9059085972').slice(0, 40),
+        description: String(p.description || '').slice(0, 3000),
+        details: cleanDetails,
+        images: fittedImgs
+      };
+    }
+
+    function buildReviewPayload(r, isCreate) {
+      const ownerId = isCreate
+        ? (auth?.currentUser?.uid || r.ownerId || 'admin')
+        : (r.ownerId || auth?.currentUser?.uid || 'admin');
+      r.ownerId = ownerId;
+      return {
+        id: String(r.id).slice(0, 80),
+        author: String(r.author || 'Member').slice(0, 100),
+        role: String(r.role || 'Community Member').slice(0, 100),
+        rating: Math.min(5, Math.max(1, Number(r.rating) || 5)),
+        comment: String(r.comment || '').slice(0, 1200),
+        timestamp: String(r.timestamp || 'Just now').slice(0, 60),
+        createdAt: isCreate || !r._createdAtTs ? serverTimestamp() : r._createdAtTs,
+        updatedAt: serverTimestamp(),
+        status: r.status === 'approved' ? 'approved' : 'pending',
+        adminReply: String(r.adminReply || '').slice(0, 800),
+        ownerId: String(ownerId).slice(0, 128)
+      };
+    }
+
+    async function ensureCreatedAtPreserved(colName, obj) {
+      if (!obj || obj._createdAtTs) return;
+      try {
+        const snap = await getDoc(doc(db, colName, obj.id));
+        if (snap.exists()) {
+          const data = snap.data();
+          if (data?.createdAt) obj._createdAtTs = data.createdAt;
+          if (data?.ownerId) obj.ownerId = data.ownerId;
+        }
+      } catch (_) {}
+    }
+
+    async function ensureBaselineCollectionSynced(colName) {
+      if (cloudKnown[colName]) return;
+      const batch = writeBatch(db);
+      if (colName === 'categories') {
+        state.categories.forEach((c, idx) => {
+          batch.set(doc(db, 'categories', c.id), buildCategoryPayload(c, idx));
+        });
+      } else if (colName === 'banners') {
+        for (let i = 0; i < state.banners.length; i++) {
+          const b = state.banners[i];
+          batch.set(doc(db, 'banners', b.id), await buildBannerPayload(b, i));
+        }
+      } else if (colName === 'promoAds') {
+        for (let i = 0; i < state.promoAds.length; i++) {
+          const ad = state.promoAds[i];
+          batch.set(doc(db, 'promoAds', ad.id), await buildPromoPayload(ad, i));
+        }
+      } else if (colName === 'posts') {
+        for (const p of state.posts) {
+          const isNew = !cloudPostIds.has(p.id);
+          if (!isNew) await ensureCreatedAtPreserved('posts', p);
+          batch.set(doc(db, 'posts', p.id), await buildPostPayload(p, isNew));
+          cloudPostIds.add(p.id);
+        }
+      } else if (colName === 'reviews') {
+        for (const r of state.reviews) {
+          const isNew = !cloudReviewIds.has(r.id);
+          if (!isNew) await ensureCreatedAtPreserved('reviews', r);
+          batch.set(doc(db, 'reviews', r.id), buildReviewPayload(r, isNew));
+          cloudReviewIds.add(r.id);
+        }
+      }
+      await batch.commit();
+      cloudKnown[colName] = true;
+    }
+
+    window.bbCloud = {
+      async init() {
+        const cfg = await loadFirebaseConfig();
+        if (!cfg) return;
+        app = initializeApp(cfg);
+        db = getFirestore(app, cfg.firestoreDatabaseId);
+        auth = getAuth(app);
+        state.firebaseReady = true;
+
+        await testConnection();
+        startPublicListeners();
+
+        authUnsub = onAuthStateChanged(auth, async (fbUser) => {
+          if (fbUser) {
+            const resolved = await resolveUserRole(fbUser);
+            state.currentUser = resolved;
+            dbSet(STORAGE_KEYS.USER, resolved);
+            startUserListeners(resolved);
+          } else {
+            clearUserListeners();
+            state.currentUser = null;
+            dbSet(STORAGE_KEYS.USER, null);
+          }
+          render();
+        });
+      },
+
+      async registerWithEmail(name, email, password) {
+        if (!auth) return null;
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        if (name) {
+          try { await updateProfile(cred.user, { displayName: name }); } catch (_) {}
+        }
+        try { await sendEmailVerification(cred.user); } catch (_) {}
+        const resolved = {
+          ...(await resolveUserRole(cred.user)),
+          name: name || cred.user.displayName || email.split('@')[0]
+        };
+        state.currentUser = resolved;
+        dbSet(STORAGE_KEYS.USER, resolved);
+        startUserListeners(resolved);
+        return resolved;
+      },
+
+      async signInWithEmail(email, password) {
+        if (!auth) return null;
+        const cred = await signInWithEmailAndPassword(auth, email, password);
+        const resolved = await resolveUserRole(cred.user);
+        state.currentUser = resolved;
+        dbSet(STORAGE_KEYS.USER, resolved);
+        startUserListeners(resolved);
+        return resolved;
+      },
+
+      async signInWithGoogle() {
+        if (!auth) return null;
+        const result = await signInWithPopup(auth, googleProvider);
+        const resolved = await resolveUserRole(result.user);
+        state.currentUser = resolved;
+        dbSet(STORAGE_KEYS.USER, resolved);
+        startUserListeners(resolved);
+        return resolved;
+      },
+
+      async signOutUser() {
+        if (!auth) return;
+        clearUserListeners();
+        await signOut(auth);
+      },
+
+      async saveSettings(settingsObj) {
+        if (!db) return;
+        try {
+          await setDoc(doc(db, 'settings', 'site'), buildSettingsPayload(settingsObj));
+          cloudKnown.settings = true;
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, 'settings/site');
+        }
+      },
+
+      async saveCategory(catObj, orderIdx) {
+        if (!db) return;
+        try {
+          await ensureBaselineCollectionSynced('categories');
+          await setDoc(doc(db, 'categories', catObj.id), buildCategoryPayload(catObj, orderIdx));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `categories/${catObj.id}`);
+        }
+      },
+
+      async deleteCategory(catId) {
+        if (!db) return;
+        try {
+          await ensureBaselineCollectionSynced('categories');
+          await deleteDoc(doc(db, 'categories', catId));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `categories/${catId}`);
+        }
+      },
+
+      async saveBanner(bannerObj) {
+        if (!db) return;
+        try {
+          await ensureBaselineCollectionSynced('banners');
+          const idx = Math.max(0, state.banners.findIndex(b => b.id === bannerObj.id));
+          await setDoc(doc(db, 'banners', bannerObj.id), await buildBannerPayload(bannerObj, idx));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `banners/${bannerObj.id}`);
+        }
+      },
+
+      async savePromoAd(promoObj) {
+        if (!db) return;
+        try {
+          await ensureBaselineCollectionSynced('promoAds');
+          const idx = Math.max(0, state.promoAds.findIndex(a => a.id === promoObj.id));
+          await setDoc(doc(db, 'promoAds', promoObj.id), await buildPromoPayload(promoObj, idx));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `promoAds/${promoObj.id}`);
+        }
+      },
+
+      async savePost(postObj, isCreate = false) {
+        if (!db) return;
+        try {
+          if (!isCreate && state.currentUser?.role === 'admin' && !cloudKnown.posts) {
+            await ensureBaselineCollectionSynced('posts');
+          }
+          const isNew = isCreate || !cloudPostIds.has(postObj.id);
+          if (!isNew) await ensureCreatedAtPreserved('posts', postObj);
+          await setDoc(doc(db, 'posts', postObj.id), await buildPostPayload(postObj, isNew));
+          cloudPostIds.add(postObj.id);
+          cloudKnown.posts = true;
+        } catch (err) {
+          handleFirestoreError(err, isCreate ? OperationType.CREATE : OperationType.UPDATE, `posts/${postObj.id}`);
+        }
+      },
+
+      async deletePost(postId) {
+        if (!db) return;
+        try {
+          if (state.currentUser?.role === 'admin' && !cloudKnown.posts) {
+            await ensureBaselineCollectionSynced('posts');
+          }
+          await deleteDoc(doc(db, 'posts', postId));
+          cloudPostIds.delete(postId);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `posts/${postId}`);
+        }
+      },
+
+      async saveReview(revObj, isCreate = false) {
+        if (!db) return;
+        try {
+          if (!isCreate && state.currentUser?.role === 'admin' && !cloudKnown.reviews) {
+            await ensureBaselineCollectionSynced('reviews');
+          }
+          const isNew = isCreate || !cloudReviewIds.has(revObj.id);
+          if (!isNew) await ensureCreatedAtPreserved('reviews', revObj);
+          await setDoc(doc(db, 'reviews', revObj.id), buildReviewPayload(revObj, isNew));
+          cloudReviewIds.add(revObj.id);
+          cloudKnown.reviews = true;
+        } catch (err) {
+          handleFirestoreError(err, isCreate ? OperationType.CREATE : OperationType.UPDATE, `reviews/${revObj.id}`);
+        }
+      },
+
+      async deleteReview(revId) {
+        if (!db) return;
+        try {
+          if (state.currentUser?.role === 'admin' && !cloudKnown.reviews) {
+            await ensureBaselineCollectionSynced('reviews');
+          }
+          await deleteDoc(doc(db, 'reviews', revId));
+          cloudReviewIds.delete(revId);
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `reviews/${revId}`);
+        }
+      },
+
+      async syncAllToCloud() {
+        if (!db || state.currentUser?.role !== 'admin') {
+          showToast('Please sign in as Admin first.', 'error');
+          return;
+        }
+        try {
+          await setDoc(doc(db, 'settings', 'site'), buildSettingsPayload(state.settings));
+          cloudKnown.settings = true;
+          cloudKnown.categories = false;
+          cloudKnown.banners = false;
+          cloudKnown.promoAds = false;
+          cloudKnown.posts = false;
+          cloudKnown.reviews = false;
+          await ensureBaselineCollectionSynced('categories');
+          await ensureBaselineCollectionSynced('banners');
+          await ensureBaselineCollectionSynced('promoAds');
+          await ensureBaselineCollectionSynced('posts');
+          await ensureBaselineCollectionSynced('reviews');
+          showToast('All settings, banners, categories, posts & reviews synced live to Cloud!');
+          render();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, 'syncAllToCloud');
+        }
+      }
+    };
   </script>
 </body>
 </html>
