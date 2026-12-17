@@ -1098,6 +1098,15 @@
       }
     }
 
+    function normalizeAdminLoginId(rawId) {
+      const cleaned = String(rawId || '').trim().toLowerCase();
+      if (!cleaned) return '';
+      if (cleaned === 'admin' || cleaned === 'vivibazar23' || cleaned === 'vivbazar23' || cleaned === 'vivbazar23@gmail.com') {
+        return 'vivibazar23@gmail.com';
+      }
+      return cleaned.includes('@') ? cleaned : `${cleaned}@gmail.com`;
+    }
+
     async function handleAdminEmailLogin(event) {
       event.preventDefault();
       if (!window.bbCloud) {
@@ -1105,21 +1114,59 @@
         return;
       }
       const form = event.target;
-      const email = form.adminEmail.value.trim().toLowerCase();
+      const email = normalizeAdminLoginId(form.adminEmail.value);
       const password = form.adminPassword.value;
       try {
         const userObj = await window.bbCloud.signInWithEmail(email, password);
         if (!userObj) return;
-        state.showLoginModal = false;
         if (userObj.role === 'admin') {
+          state.showLoginModal = false;
           state.activeView = 'admin';
-          showToast('Admin Dashboard unlocked! All edits sync live.');
+          showToast('Admin Dashboard unlocked! All edits auto-sync live.');
+        } else if (userObj.needsVerification) {
+          showToast('Verify your Gmail link (sent to inbox) OR click "Continue with Google" below once to unlock Admin.', 'error');
         } else {
-          showToast('Signed in, but this account needs a verified Admin email.', 'error');
+          state.showLoginModal = false;
+          showToast('This account is a Member account, not an Admin.', 'error');
         }
         render();
       } catch (err) {
-        const msg = formatAuthErrorToast(err, 'Admin sign-in failed.');
+        const msg = formatAuthErrorToast(err, 'Admin sign-in failed. Click "Continue with Google" once, then set password in Admin Settings.');
+        if (msg) showToast(msg, 'error');
+      }
+    }
+
+    async function sendAdminPasswordSetupEmail() {
+      if (!window.bbCloud) {
+        showToast('Cloud auth is initializing, please try again.', 'error');
+        return;
+      }
+      const inputVal = document.getElementById('admin-login-id')?.value || 'vivibazar23@gmail.com';
+      const email = normalizeAdminLoginId(inputVal) || 'vivibazar23@gmail.com';
+      try {
+        await window.bbCloud.sendPasswordSetupEmail(email);
+        showToast(`Password setup link sent to ${email}! Check your inbox/spam.`);
+      } catch (err) {
+        const msg = formatAuthErrorToast(err, 'Could not send password email.');
+        if (msg) showToast(msg, 'error');
+      }
+    }
+
+    async function adminSetOrUpdatePassword(event) {
+      event.preventDefault();
+      if (!window.bbCloud) return;
+      const form = event.target;
+      const newPwd = form.newAdminPassword.value;
+      if (!newPwd || newPwd.length < 6) {
+        showToast('Password must be at least 6 characters.', 'error');
+        return;
+      }
+      try {
+        await window.bbCloud.setAdminPassword(newPwd);
+        form.reset();
+        showToast('Admin password saved! You can now log in with User ID + Password.');
+      } catch (err) {
+        const msg = formatAuthErrorToast(err, 'Could not update password. Try signing in again.');
         if (msg) showToast(msg, 'error');
       }
     }
@@ -1132,15 +1179,16 @@
       try {
         const userObj = await window.bbCloud.signInWithGoogle();
         if (!userObj) return;
-        state.showLoginModal = false;
         if (openAdminOnSuccess) {
           if (userObj.role === 'admin') {
+            state.showLoginModal = false;
             state.activeView = 'admin';
             showToast('Admin Dashboard unlocked! All edits sync live.');
           } else {
-            showToast('Signed in, but this Google account is not an Admin.', 'error');
+            showToast(`Signed in as ${userObj.email || 'unknown'} — Admin requires vivibazar23@gmail.com.`, 'error');
           }
         } else {
+          state.showLoginModal = false;
           if (userObj.role === 'admin') {
             showToast('Welcome back, Admin!');
           } else {
@@ -2557,10 +2605,10 @@
                   ${state.firebaseConnected ? '● FIREBASE CLOUD LIVE' : '● CONNECTING CLOUD...'}
                 </span>
               </div>
-              <p class="text-xs text-gray-500">Approve posts, edit listings, manage banners, categories, reviews & site branding — synced live to all visitors & Incognito.</p>
+              <p class="text-xs text-gray-500">Every edit saves automatically to Live Cloud — visitors &amp; Incognito see updates immediately (no need to click Sync every time).</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              <button type="button" onclick="window.bbCloud && window.bbCloud.syncAllToCloud();" class="px-4 py-2 rounded-full bg-brand-primary text-white text-xs font-bold shadow-2xs">Sync All to Live Cloud</button>
+              <button type="button" onclick="window.bbCloud && window.bbCloud.syncAllToCloud();" title="Only needed once initially or after restoring a backup" class="px-4 py-2 rounded-full bg-brand-primary text-white text-xs font-bold shadow-2xs">Sync All to Live Cloud</button>
               <button onclick="state.activeView='home'; render();" class="px-4 py-2 rounded-full bg-white border text-xs font-bold">← Back to Marketplace</button>
             </div>
           </div>
@@ -3011,10 +3059,16 @@
                   <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-primary text-white font-bold">Save All Branding & Links</button>
                 </form>
 
-                <div class="pt-4 border-t space-y-1.5 text-xs">
-                  <div class="font-bold text-gray-800">Admin Access Protection</div>
-                  <p class="text-[11px] text-gray-500">Admin access is secured via Google Sign-In (<span class="font-semibold text-gray-700">${esc(state.currentUser?.email || 'vivibazar23@gmail.com')}</span>) and Firebase Firestore security rules.</p>
-                </div>
+                <form onsubmit="adminSetOrUpdatePassword(event)" class="pt-4 border-t space-y-2 text-xs">
+                  <div class="font-bold text-gray-800">Set / Update Admin Password</div>
+                  <p class="text-[11px] text-gray-500">
+                    Set a password for User ID <strong class="text-gray-700">vivbazar23</strong> / <strong class="text-gray-700">vivibazar23</strong> so you can log in with User ID &amp; Password anytime.
+                  </p>
+                  <div class="flex gap-2">
+                    <input name="newAdminPassword" type="password" required minlength="6" placeholder="New password (min 6 chars)" class="flex-1 px-3 py-2 rounded-xl border" />
+                    <button type="submit" class="px-4 py-2 rounded-xl bg-brand-dark hover:bg-brand-primary text-white font-bold transition">Save Password</button>
+                  </div>
+                </form>
               </div>
 
               <div class="bg-white rounded-3xl p-5 border border-gray-100 shadow-card space-y-4">
@@ -3515,9 +3569,16 @@
               <div class="p-4 rounded-2xl bg-brand-light border border-brand-mint text-center">
                 <div class="font-bold text-sm text-brand-dark">Signed in as ${esc((state.currentUser.name || 'Member').slice(0, 18))}</div>
                 <div class="text-xs text-gray-500 mt-0.5">${esc(state.currentUser.email || 'Member')}</div>
+                ${state.currentUser.needsVerification ? `
+                  <p class="mt-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2">
+                    Admin email is not verified yet. Click <strong>Continue with Google</strong> below once (or verify the link in your Gmail inbox) to unlock Admin Dashboard.
+                  </p>
+                ` : ''}
                 <div class="mt-4 flex flex-wrap justify-center gap-2">
                   ${state.currentUser.role === 'admin' ? `
                     <button onclick="state.showLoginModal=false; state.activeView='admin'; render();" class="px-4 py-2 rounded-xl bg-brand-dark text-white text-xs font-bold">Admin Dashboard</button>
+                  ` : state.currentUser.needsVerification ? `
+                    <button onclick="signInWithGoogleAuth(true)" class="px-4 py-2 rounded-xl bg-brand-dark text-white text-xs font-bold">Verify Admin with Google</button>
                   ` : `
                     <button onclick="state.showLoginModal=false; state.activeView='my-ads'; render();" class="px-4 py-2 rounded-xl bg-brand-primary text-white text-xs font-bold">My Ads</button>
                   `}
@@ -3577,21 +3638,33 @@
                 </button>
               ` : `
                 <div class="space-y-3">
-                  <button type="button" onclick="signInWithGoogleAuth(true)" class="w-full py-3 px-4 rounded-2xl bg-brand-dark hover:bg-brand-primary text-white font-bold text-sm flex items-center justify-center gap-2.5 shadow transition">
-                    <svg class="w-4 h-4 fill-current" viewBox="0 0 24 24"><path d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z"/></svg>
-                    <span>Admin Sign In with Google (vivibazar23@gmail.com)</span>
-                  </button>
+                  <form onsubmit="handleAdminEmailLogin(event)" class="space-y-2.5">
+                    <div>
+                      <label class="block text-xs font-bold text-gray-700 mb-1">Admin User ID</label>
+                      <input id="admin-login-id" name="adminEmail" type="text" required value="vivbazar23" placeholder="vivbazar23 or vivibazar23@gmail.com" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold text-gray-700 mb-1">Admin Password</label>
+                      <input name="adminPassword" type="password" required placeholder="Enter your admin password" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
+                    </div>
+                    <button type="submit" class="w-full py-3 rounded-2xl bg-brand-dark hover:bg-brand-primary text-white font-bold text-sm transition">Login to Admin Dashboard</button>
+                  </form>
+
+                  <div class="text-center">
+                    <button type="button" onclick="sendAdminPasswordSetupEmail()" class="text-[11px] font-bold text-brand-primary hover:underline">
+                      First time or forgot password? Send password setup email
+                    </button>
+                  </div>
 
                   <div class="relative my-2 text-center">
                     <div class="border-t border-gray-200"></div>
-                    <span class="px-2.5 bg-white text-[10px] font-bold text-gray-400 relative -top-2.5">OR ADMIN EMAIL</span>
+                    <span class="px-2.5 bg-white text-[10px] font-bold text-gray-400 relative -top-2.5">OR</span>
                   </div>
 
-                  <form onsubmit="handleAdminEmailLogin(event)" class="space-y-2.5">
-                    <input name="adminEmail" type="email" required value="vivibazar23@gmail.com" placeholder="Admin Email" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
-                    <input name="adminPassword" type="password" required placeholder="Admin Password" class="w-full px-3.5 py-2.5 rounded-2xl border border-gray-200 text-xs sm:text-sm" />
-                    <button type="submit" class="w-full py-2.5 rounded-2xl bg-gray-900 hover:bg-brand-dark text-white font-bold text-xs sm:text-sm transition">Unlock Admin Dashboard</button>
-                  </form>
+                  <button type="button" onclick="signInWithGoogleAuth(true)" class="w-full py-2.5 px-4 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-800 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition">
+                    <svg class="w-4 h-4 fill-brand-primary" viewBox="0 0 24 24"><path d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81z"/></svg>
+                    <span>Continue with Google</span>
+                  </button>
                 </div>
               `}
             `}
@@ -3848,10 +3921,15 @@
     import {
       getAuth,
       GoogleAuthProvider,
+      EmailAuthProvider,
       onAuthStateChanged,
       createUserWithEmailAndPassword,
       signInWithEmailAndPassword,
       updateProfile,
+      updatePassword,
+      linkWithCredential,
+      reauthenticateWithPopup,
+      sendPasswordResetEmail,
       sendEmailVerification,
       signInWithPopup,
       signOut
@@ -3886,6 +3964,7 @@
     let db = null;
     let auth = null;
     const googleProvider = new GoogleAuthProvider();
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
 
     const cloudKnown = {
       settings: false,
@@ -4145,18 +4224,34 @@
 
     async function resolveUserRole(fbUser) {
       if (!fbUser) return null;
-      let isAdmin = fbUser.email === ADMIN_EMAIL && fbUser.emailVerified === true;
-      if (!isAdmin) {
+      const rawEmail = fbUser.email || fbUser.providerData?.find(p => p.email)?.email || '';
+      const emailLower = rawEmail.toLowerCase();
+      let isAdmin = emailLower === ADMIN_EMAIL && fbUser.emailVerified === true;
+      if (isAdmin) {
+        try {
+          const adminRef = doc(db, 'admins', fbUser.uid);
+          const snap = await getDoc(adminRef);
+          if (!snap.exists()) {
+            await setDoc(adminRef, { uid: fbUser.uid, createdAt: serverTimestamp() });
+          }
+        } catch (_) {}
+      } else {
         try {
           const adminDoc = await getDoc(doc(db, 'admins', fbUser.uid));
           if (adminDoc.exists()) isAdmin = true;
         } catch (_) {}
       }
+      const needsVerification = emailLower === ADMIN_EMAIL && fbUser.emailVerified !== true && !isAdmin;
+      if (needsVerification) {
+        try { await sendEmailVerification(fbUser); } catch (_) {}
+      }
       return {
         uid: fbUser.uid,
-        name: fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : 'Member'),
-        email: fbUser.email || '',
-        role: isAdmin ? 'admin' : 'user'
+        name: fbUser.displayName || (rawEmail ? rawEmail.split('@')[0] : 'Member'),
+        email: rawEmail,
+        emailVerified: !!fbUser.emailVerified,
+        role: isAdmin ? 'admin' : 'user',
+        needsVerification
       };
     }
 
@@ -4393,6 +4488,48 @@
         dbSet(STORAGE_KEYS.USER, resolved);
         startUserListeners(resolved);
         return resolved;
+      },
+
+      async sendPasswordSetupEmail(email) {
+        if (!auth) return;
+        await sendPasswordResetEmail(auth, email);
+      },
+
+      async setAdminPassword(newPassword) {
+        if (!auth || !auth.currentUser) {
+          throw new Error('Please sign in as Admin first.');
+        }
+        const user = auth.currentUser;
+        if (!user.emailVerified) {
+          try { await sendEmailVerification(user); } catch (_) {}
+          throw new Error('Verify your email first or sign in once with Google.');
+        }
+        try {
+          const adminRef = doc(db, 'admins', user.uid);
+          const snap = await getDoc(adminRef);
+          if (!snap.exists()) {
+            await setDoc(adminRef, { uid: user.uid, createdAt: serverTimestamp() });
+          }
+        } catch (_) {}
+        const hasPasswordProvider = (user.providerData || []).some(p => p.providerId === 'password');
+        const applyChange = async () => {
+          if (hasPasswordProvider) {
+            await updatePassword(user, newPassword);
+          } else {
+            const cred = EmailAuthProvider.credential(user.email, newPassword);
+            await linkWithCredential(user, cred);
+          }
+        };
+        try {
+          await applyChange();
+        } catch (err) {
+          if (err?.code === 'auth/requires-recent-login') {
+            await reauthenticateWithPopup(user, googleProvider);
+            await applyChange();
+          } else {
+            throw err;
+          }
+        }
       },
 
       async signOutUser() {
