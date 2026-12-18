@@ -588,19 +588,12 @@
       const todayKey = getLocalTodayKey();
       const saved = await dbGet(STORAGE_KEYS.VISITOR_STATS);
       let stats = saved && typeof saved === 'object'
-        ? { total: Number(saved.total) || 0, todayDate: saved.todayDate || todayKey, todayCount: Number(saved.todayCount) || 0 }
-        : { total: 0, todayDate: todayKey, todayCount: 0 };
+        ? { total: Math.max(1, Number(saved.total) || 1), todayDate: saved.todayDate || todayKey, todayCount: Number(saved.todayCount) || 0 }
+        : { total: 1, todayDate: todayKey, todayCount: 1 };
 
       if (stats.todayDate !== todayKey) {
         stats.todayDate = todayKey;
         stats.todayCount = 0;
-      }
-
-      if (!sessionStorage.getItem('bb_visit_counted')) {
-        stats.total += 1;
-        stats.todayCount += 1;
-        sessionStorage.setItem('bb_visit_counted', '1');
-        await dbSet(STORAGE_KEYS.VISITOR_STATS, stats);
       }
       state.visitorStats = stats;
     }
@@ -612,24 +605,36 @@
       return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
     }
 
-    async function computeWebsiteStorageMetrics() {
+    function stripVolatileCloudMeta(obj) {
+      if (Array.isArray(obj)) {
+        return [...obj]
+          .sort((a, b) => String(a?.id || '').localeCompare(String(b?.id || '')))
+          .map(stripVolatileCloudMeta);
+      }
+      if (obj && typeof obj === 'object') {
+        const out = {};
+        const keys = Object.keys(obj).sort();
+        for (const k of keys) {
+          if (k === '_createdAtTs' || k === 'createdAtMs' || k === 'createdAt' || k === 'updatedAt') continue;
+          out[k] = stripVolatileCloudMeta(obj[k]);
+        }
+        return out;
+      }
+      return obj;
+    }
+
+    function computeWebsiteStorageMetrics() {
       const enc = new TextEncoder();
       const byteSize = (obj) => {
-        try { return enc.encode(JSON.stringify(obj ?? '')).length; } catch (_) { return 0; }
+        try { return enc.encode(JSON.stringify(stripVolatileCloudMeta(obj ?? ''))).length; } catch (_) { return 0; }
       };
       const postsBytes = byteSize(state.posts);
       const bannersBytes = byteSize(state.banners) + byteSize(state.promoAds);
-      const otherBytes = byteSize(state.settings) + byteSize(state.categories) + byteSize(state.reviews) + byteSize(state.registeredUsers) + byteSize(state.wishlist) + byteSize(state.visitorStats);
+      const otherBytes = byteSize(state.settings) + byteSize(state.categories) + byteSize(state.reviews);
       const totalBytes = postsBytes + bannersBytes + otherBytes;
 
-      let quotaBytes = 0;
-      if (navigator.storage && navigator.storage.estimate) {
-        try {
-          const est = await navigator.storage.estimate();
-          quotaBytes = est.quota || 0;
-        } catch (_) {}
-      }
-      state.storageMetrics = { totalBytes, postsBytes, bannersBytes, otherBytes, quotaBytes };
+      state.storageMetrics = { totalBytes, postsBytes, bannersBytes, otherBytes, quotaBytes: 0 };
+      return state.storageMetrics;
     }
 
     async function hydrateStateFromIndexedDB(skipUrlCheck = false) {
@@ -655,7 +660,7 @@
       if (Array.isArray(wishlist)) state.wishlist = wishlist;
 
       await recordAndLoadVisitorStats();
-      await computeWebsiteStorageMetrics();
+      computeWebsiteStorageMetrics();
 
       if (!skipUrlCheck) {
         const params = new URLSearchParams(window.location.search);
@@ -1185,7 +1190,12 @@
             state.activeView = 'admin';
             showToast('Admin Dashboard unlocked! All edits sync live.');
           } else {
-            showToast(`Signed in as ${userObj.email || 'unknown'} — Admin requires vivibazar23@gmail.com.`, 'error');
+            const signedEmail = (userObj.email || 'unknown').toLowerCase();
+            if (signedEmail === 'vivibazar23@gmail.com') {
+              showToast('Signed in as vivibazar23@gmail.com, but Admin verification did not complete. Please click Verify Admin with Google once more.', 'error');
+            } else {
+              showToast(`Signed in as ${userObj.email || 'unknown'} — Admin requires vivibazar23@gmail.com.`, 'error');
+            }
           }
         } else {
           state.showLoginModal = false;
@@ -2592,6 +2602,7 @@
         `;
       }
 
+      computeWebsiteStorageMetrics();
       const pendingPosts = state.posts.filter(p => p.status !== 'approved');
       const pendingReviews = state.reviews.filter(r => r.status !== 'approved');
 
@@ -2643,7 +2654,7 @@
                   <span class="text-[11px] font-bold uppercase tracking-wide text-gray-400 block">Website Space Occupied</span>
                   <div class="font-display font-black text-xl sm:text-2xl text-sky-700 mt-0.5">${formatBytesHuman(state.storageMetrics?.totalBytes || 0)}</div>
                 </div>
-                <button type="button" onclick="computeWebsiteStorageMetrics().then(() => render());" title="Refresh Space Usage" class="w-10 h-10 rounded-2xl bg-sky-50 hover:bg-sky-100 text-sky-700 flex items-center justify-center transition">
+                <button type="button" onclick="computeWebsiteStorageMetrics(); render();" title="Refresh Space Usage" class="w-10 h-10 rounded-2xl bg-sky-50 hover:bg-sky-100 text-sky-700 flex items-center justify-center transition">
                   <i data-lucide="hard-drive" class="w-5 h-5"></i>
                 </button>
               </div>
@@ -3571,7 +3582,7 @@
                 <div class="text-xs text-gray-500 mt-0.5">${esc(state.currentUser.email || 'Member')}</div>
                 ${state.currentUser.needsVerification ? `
                   <p class="mt-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2">
-                    Admin email is not verified yet. Click <strong>Continue with Google</strong> below once (or verify the link in your Gmail inbox) to unlock Admin Dashboard.
+                    Admin email is not verified yet. Click <strong>Verify Admin with Google</strong> below once (or click the link in your Gmail inbox) to unlock Admin Dashboard.
                   </p>
                 ` : ''}
                 <div class="mt-4 flex flex-wrap justify-center gap-2">
@@ -3947,7 +3958,8 @@
       limit,
       onSnapshot,
       serverTimestamp,
-      writeBatch
+      writeBatch,
+      runTransaction
     } from 'https://www.gstatic.com/firebasejs/11.4.0/firebase-firestore.js';
 
     const OperationType = {
@@ -4040,6 +4052,7 @@
         if (adminAllPosts.length > 0 || cloudKnown.posts) {
           state.posts = [...adminAllPosts].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
           dbSet(STORAGE_KEYS.POSTS, state.posts);
+          computeWebsiteStorageMetrics();
         }
         return;
       }
@@ -4050,6 +4063,7 @@
       if (merged.length > 0 || cloudKnown.posts) {
         state.posts = merged;
         dbSet(STORAGE_KEYS.POSTS, state.posts);
+        computeWebsiteStorageMetrics();
       }
     }
 
@@ -4058,6 +4072,7 @@
         if (adminAllReviews.length > 0 || cloudKnown.reviews) {
           state.reviews = [...adminAllReviews].sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
           dbSet(STORAGE_KEYS.REVIEWS, state.reviews);
+          computeWebsiteStorageMetrics();
         }
         return;
       }
@@ -4068,6 +4083,7 @@
       if (merged.length > 0 || cloudKnown.reviews) {
         state.reviews = merged;
         dbSet(STORAGE_KEYS.REVIEWS, state.reviews);
+        computeWebsiteStorageMetrics();
       }
     }
 
@@ -4104,6 +4120,7 @@
           };
           dbSet(STORAGE_KEYS.SETTINGS, state.settings);
           document.title = `${state.settings.brandName} - Classifieds & Community`;
+          computeWebsiteStorageMetrics();
           render();
         }
       }, (err) => handleFirestoreError(err, OperationType.GET, 'settings/site'));
@@ -4117,6 +4134,7 @@
             .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
           state.categories = list;
           dbSet(STORAGE_KEYS.CATEGORIES, list);
+          computeWebsiteStorageMetrics();
           render();
         }
       }, (err) => handleFirestoreError(err, OperationType.LIST, 'categories'));
@@ -4130,6 +4148,7 @@
             .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
           state.banners = list;
           dbSet(STORAGE_KEYS.BANNERS, list);
+          computeWebsiteStorageMetrics();
           render();
         }
       }, (err) => handleFirestoreError(err, OperationType.LIST, 'banners'));
@@ -4143,6 +4162,7 @@
             .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
           state.promoAds = list;
           dbSet(STORAGE_KEYS.PROMO_ADS, list);
+          computeWebsiteStorageMetrics();
           render();
         }
       }, (err) => handleFirestoreError(err, OperationType.LIST, 'promoAds'));
@@ -4164,6 +4184,51 @@
         mergeReviewsFromCloud();
         render();
       }, (err) => handleFirestoreError(err, OperationType.LIST, 'reviews'));
+
+      onSnapshot(doc(db, 'analytics', 'visitors'), (snap) => {
+        state.firebaseConnected = true;
+        if (snap.exists()) {
+          const d = snap.data();
+          const todayKey = getLocalTodayKey();
+          const sameDay = d.todayDate === todayKey;
+          state.visitorStats = {
+            total: Math.max(1, Number(d.total) || 1),
+            todayDate: todayKey,
+            todayCount: sameDay ? Math.max(1, Number(d.todayCount) || 1) : 0
+          };
+          dbSet(STORAGE_KEYS.VISITOR_STATS, state.visitorStats);
+          render();
+        }
+      }, () => {});
+    }
+
+    async function recordCloudVisit() {
+      if (!db || sessionStorage.getItem('bb_cloud_visit_counted')) return;
+      const todayKey = getLocalTodayKey();
+      const ref = doc(db, 'analytics', 'visitors');
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) {
+            tx.set(ref, {
+              total: 1,
+              todayDate: todayKey,
+              todayCount: 1,
+              updatedAt: serverTimestamp()
+            });
+          } else {
+            const d = snap.data();
+            const sameDay = d.todayDate === todayKey;
+            tx.update(ref, {
+              total: (Number(d.total) || 0) + 1,
+              todayDate: todayKey,
+              todayCount: sameDay ? (Number(d.todayCount) || 0) + 1 : 1,
+              updatedAt: serverTimestamp()
+            });
+          }
+        });
+        sessionStorage.setItem('bb_cloud_visit_counted', '1');
+      } catch (_) {}
     }
 
     function clearUserListeners() {
@@ -4222,11 +4287,22 @@
       }
     }
 
-    async function resolveUserRole(fbUser) {
+    async function resolveUserRole(fbUser, opts = {}) {
       if (!fbUser) return null;
       const rawEmail = fbUser.email || fbUser.providerData?.find(p => p.email)?.email || '';
       const emailLower = rawEmail.toLowerCase();
-      let isAdmin = emailLower === ADMIN_EMAIL && fbUser.emailVerified === true;
+      let signInProvider = opts.fromGooglePopup ? 'google.com' : '';
+      try {
+        const tokenRes = await fbUser.getIdTokenResult();
+        if (tokenRes?.signInProvider) signInProvider = tokenRes.signInProvider;
+      } catch (_) {}
+      const hasGoogleProvider =
+        opts.fromGooglePopup === true ||
+        signInProvider === 'google.com' ||
+        (fbUser.providerData || []).some(
+          p => p.providerId === 'google.com' && (!p.email || p.email.toLowerCase() === emailLower)
+        );
+      let isAdmin = emailLower === ADMIN_EMAIL && (fbUser.emailVerified === true || hasGoogleProvider);
       if (isAdmin) {
         try {
           const adminRef = doc(db, 'admins', fbUser.uid);
@@ -4249,7 +4325,7 @@
         uid: fbUser.uid,
         name: fbUser.displayName || (rawEmail ? rawEmail.split('@')[0] : 'Member'),
         email: rawEmail,
-        emailVerified: !!fbUser.emailVerified,
+        emailVerified: !!(fbUser.emailVerified || hasGoogleProvider),
         role: isAdmin ? 'admin' : 'user',
         needsVerification
       };
@@ -4437,6 +4513,7 @@
 
         await testConnection();
         startPublicListeners();
+        recordCloudVisit();
 
         authUnsub = onAuthStateChanged(auth, async (fbUser) => {
           if (fbUser) {
@@ -4483,7 +4560,10 @@
       async signInWithGoogle() {
         if (!auth) return null;
         const result = await signInWithPopup(auth, googleProvider);
-        const resolved = await resolveUserRole(result.user);
+        try { await result.user.reload(); } catch (_) {}
+        try { await result.user.getIdToken(true); } catch (_) {}
+        const freshUser = auth.currentUser || result.user;
+        const resolved = await resolveUserRole(freshUser, { fromGooglePopup: true });
         state.currentUser = resolved;
         dbSet(STORAGE_KEYS.USER, resolved);
         startUserListeners(resolved);
@@ -4500,7 +4580,8 @@
           throw new Error('Please sign in as Admin first.');
         }
         const user = auth.currentUser;
-        if (!user.emailVerified) {
+        const hasGoogleProvider = (user.providerData || []).some(p => p.providerId === 'google.com');
+        if (!user.emailVerified && !hasGoogleProvider && state.currentUser?.role !== 'admin') {
           try { await sendEmailVerification(user); } catch (_) {}
           throw new Error('Verify your email first or sign in once with Google.');
         }
@@ -4512,11 +4593,12 @@
           }
         } catch (_) {}
         const hasPasswordProvider = (user.providerData || []).some(p => p.providerId === 'password');
+        const userEmail = user.email || user.providerData?.find(p => p.email)?.email || ADMIN_EMAIL;
         const applyChange = async () => {
           if (hasPasswordProvider) {
             await updatePassword(user, newPassword);
           } else {
-            const cred = EmailAuthProvider.credential(user.email, newPassword);
+            const cred = EmailAuthProvider.credential(userEmail, newPassword);
             await linkWithCredential(user, cred);
           }
         };

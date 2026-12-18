@@ -25,12 +25,15 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'google.com'
+      );
     }
 
     function isAdmin() {
       return isSignedIn() && (
-        (isVerifiedUser() && request.auth.token.email == 'vivibazar23@gmail.com') ||
+        (isVerifiedUser() && request.auth.token.email.lower() == 'vivibazar23@gmail.com') ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -144,6 +147,15 @@ service cloud.firestore {
         data.keys().hasOnly(['uid', 'createdAt']) &&
         data.uid is string && data.uid == uid && data.uid.size() <= 128 &&
         data.createdAt is timestamp;
+    }
+
+    function isValidVisitorAnalytics(data) {
+      return data.keys().hasAll(['total', 'todayDate', 'todayCount', 'updatedAt']) &&
+        data.keys().hasOnly(['total', 'todayDate', 'todayCount', 'updatedAt']) &&
+        data.total is number && data.total >= 1 && data.total <= 1000000000 &&
+        data.todayDate is string && data.todayDate.size() == 10 && data.todayDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.todayCount is number && data.todayCount >= 1 && data.todayCount <= 100000000 &&
+        data.updatedAt is timestamp;
     }
 
     // Connection test endpoint
@@ -264,6 +276,29 @@ service cloud.firestore {
       allow create: if isAdmin() && isValidId(uid) && isValidAdminDoc(incoming(), uid) && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin() && isValidId(uid);
+    }
+
+    // Shared Live Visitor Analytics ('visitors')
+    match /analytics/{docId} {
+      allow get: if isValidId(docId) && docId == 'visitors';
+      allow list: if false;
+      allow create: if isValidId(docId) && docId == 'visitors' &&
+        isValidVisitorAnalytics(incoming()) &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || (incoming().total == 1 && incoming().todayCount == 1));
+      allow update: if isValidId(docId) && docId == 'visitors' &&
+        isValidVisitorAnalytics(incoming()) &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().total == existing().total + 1 &&
+            (
+              (incoming().todayDate == existing().todayDate && incoming().todayCount == existing().todayCount + 1) ||
+              (incoming().todayDate != existing().todayDate && incoming().todayCount == 1)
+            )
+          )
+        );
+      allow delete: if false;
     }
   }
 }

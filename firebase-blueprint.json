@@ -117,6 +117,18 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "createdAt"]
+    },
+    "VisitorAnalytics": {
+      "title": "VisitorAnalytics",
+      "description": "Shared live website visitor counters.",
+      "type": "object",
+      "properties": {
+        "total": { "type": "number" },
+        "todayDate": { "type": "string", "maxLength": 20 },
+        "todayCount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["total", "todayDate", "todayCount", "updatedAt"]
     }
   },
   "firestore": {
@@ -147,6 +159,10 @@
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Authorized administrator accounts."
+    },
+    "/analytics/{docId}": {
+      "schema": { "$ref": "#/entities/VisitorAnalytics" },
+      "description": "Shared website visitor statistics ('visitors')."
     }
   }
 }
